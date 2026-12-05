@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HEIST RL — Escape del Museo Láser (PyTorch DQN)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SLEEK SINGLE-ROW COMMAND HEADER -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-emblem">
+          <img src="/static/assets/diamond_gem.jpg" alt="Diamante" />
+        </div>
+        <div>
+          <div class="brand-title">
+            HEIST RL <span class="brand-sub">Escape del Museo Láser</span>
+          </div>
+          <div class="brand-meta">
+            <span id="conn-dot" class="status-dot offline"></span>
+            <span id="conn-label">Conectando con Python...</span>
+            <span class="sep">·</span>
+            <span id="model-arch">PyTorch Double Dueling DQN</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="level-tabs" role="tablist" aria-label="Niveles del museo">
+        <button class="lvl-btn active" data-level="1">Nivel 1 · Galería</button>
+        <button class="lvl-btn" data-level="2">Nivel 2 · Bóveda</button>
+        <button class="lvl-btn" data-level="3">Nivel 3 · Experto</button>
+      </div>
+
+      <div class="top-actions">
+        <div class="speed-group" title="Velocidad de simulación">
+          <button id="btn-pause" class="icon-btn" title="Pausar / Reanudar">⏸</button>
+          <button class="spd-btn active" data-speed="1x">1x</button>
+          <button class="spd-btn" data-speed="3x">3x</button>
+          <button class="spd-btn" data-speed="10x">10x</button>
+          <button class="spd-btn" data-speed="max">MAX</button>
+        </div>
+
+        <button id="btn-burst" class="cta-btn">
+          <span>⚡</span>
+          <span id="burst-label">Entrenar +40 Ep.</span>
+        </button>
+
+        <button id="btn-quick-load" class="ghost-btn accent-emerald hidden" title="Cargar el modelo ya entrenado para demostrarlo al instante">
+          🏆 Cargar IA Entrenada
+        </button>
+
+        <button id="btn-guide" class="ghost-btn">📘 Guía Exposición</button>
+      </div>
+    </header>
+
+    <!-- BURST PROGRESS BAR -->
+    <div id="burst-bar-wrap" class="burst-bar-wrap hidden">
+      <div id="burst-bar-fill" class="burst-bar-fill"></div>
+      <span id="burst-bar-text" class="burst-bar-text">Entrenando en PyTorch...</span>
+    </div>
+
+    <!-- MAIN COMMAND WORKSPACE -->
+    <main class="workspace">
+      <!-- LEFT COLUMN: LIVE NARRATOR + MUSEUM ARENA + CONTROLS + HOW IT WORKS -->
+      <section class="arena-col">
+        <!-- LIVE NARRATOR BANNER ("¿Qué está pasando ahora?") -->
+        <div class="narrator-bar" id="narrator-bar">
+          <div class="narrator-badge" id="narrator-phase">🧪 EXPLORACIÓN</div>
+          <div class="narrator-copy">
+            <div class="narrator-headline" id="narrator-headline">Iniciando simulación en vivo con PyTorch Double Dueling DQN...</div>
+            <div class="narrator-detail" id="narrator-detail">Los agentes exploran el museo para aprender dónde están el diamante, los láseres y los guardias.</div>
+          </div>
+          <div class="wave-badges">
+            <div class="pill pill-alive" title="Agentes vivos en esta ronda">
+              <span class="pill-dot cyan"></span>
+              Vivos <strong id="hud-alive">12/12</strong>
+            </div>
+            <div class="pill pill-diamond" title="Ladrones portando el diamante">
+              ◆ <strong id="hud-diamonds">0</strong>
+            </div>
+            <div class="pill pill-escape" title="Escapes limpios en esta ronda">
+              ✓ <strong id="hud-escapes">0</strong>
+            </div>
+            <div class="pill pill-step" title="Paso actual de la ronda">
+              Paso <strong id="hud-step">0/420</strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- MUSEUM STAGE CANVAS -->
+        <div class="canvas-stage" id="canvas-stage">
+          <canvas id="museum-canvas" width="900" height="560"></canvas>
+          <div class="stage-level-tag">
+            <strong id="level-title">Galería de Cristal</strong>
+            <span id="level-subtitle">3 barreras láser · 1 guardia · 1 cámara</span>
+          </div>
+          <div id="editor-banner" class="overlay-banner hidden"></div>
+          <div id="human-banner" class="overlay-banner human hidden">
+            🎮 MODO HUMANO VS IA — Mueve con <strong>WASD</strong> o <strong>Flechas</strong> · <strong>Espacio</strong> esperar · ¡Roba el diamante y escapa!
+          </div>
+          <div id="toast" class="toast hidden"></div>
+        </div>
+
+        <!-- VISUAL ENTITY LEGEND STRIP -->
+        <div class="legend-strip">
+          <span class="leg-item"><i class="leg-swatch cyan"></i>Ladrón IA</span>
+          <span class="leg-item"><i class="leg-swatch gold"></i>Portador del Diamante</span>
+          <span class="leg-item"><i class="leg-swatch emerald"></i>Sigilo (WAIT)</span>
+          <span class="leg-item"><i class="leg-swatch amber"></i>Guardia + Linterna</span>
+          <span class="leg-item"><i class="leg-swatch violet"></i>Cámara Rotativa</span>
+          <span class="leg-item"><i class="leg-swatch crimson"></i>Láser Mortal / Eliminado ✕</span>
+        </div>
+
+        <!-- TACTICAL CONTROL DOCK -->
+        <div class="toolbar-grid">
+          <div class="tool-row">
+            <div class="tool-group">
+              <span class="group-label">Capas</span>
+              <button id="tog-lidar" class="chip active">LIDAR</button>
+              <button id="tog-cones" class="chip active">Conos</button>
+              <button id="tog-trails" class="chip active">Rastros</button>
+              <button id="tog-sound" class="chip">🔇 Sonido</button>
+            </div>
+
+            <div class="tool-group">
+              <span class="group-label">Modos</span>
+              <button id="btn-human" class="chip accent-cyan">🎮 Humano vs IA</button>
+              <button id="btn-eval" class="chip accent-gold" title="Desactiva exploración para demostrar la IA entrenada">🎯 Solo Demo (ε=0)</button>
+              <select id="sel-squad" class="mini-select" title="Tamaño del escuadrón paralelo">
+                <option value="6">6 agentes</option>
+                <option value="12" selected>12 agentes</option>
+                <option value="18">18 agentes</option>
+                <option value="24">24 agentes</option>
+              </select>
+            </div>
+
+            <div class="tool-group editor-group">
+              <span class="group-label">🛠️ Editor</span>
+              <button class="chip ed-btn active" data-tool="none">Ver</button>
+              <button class="chip ed-btn" data-tool="pillar">+ Pilar</button>
+              <button class="chip ed-btn" data-tool="laser">+ Láser</button>
+              <button class="chip ed-btn" data-tool="camera">+ Cámara</button>
+              <button class="chip ed-btn danger-chip" data-tool="erase">Borrar</button>
+              <button id="btn-reset-map" class="chip" title="Restaurar obstáculos originales">↺</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- BRIEF VISUAL GAME EXPLAINER ("Cómo va el juego") -->
+        <div class="howto-card">
+          <div class="howto-head">
+            <span class="howto-title">🎯 ¿Cómo funciona este juego de Aprendizaje por Refuerzo?</span>
+            <span class="howto-sub">Cada ronda es un episodio donde el escuadrón entrena una misma red neuronal en Python</span>
+          </div>
+          <div class="howto-steps">
+            <div class="howto-step">
+              <span class="step-num">1</span>
+              <div>
+                <strong>Misión en 2 fases</strong>
+                <p>Los agentes nacen en <b>ENTRADA</b>, deben robar el <b>◆ DIAMANTE</b> (+28 pts) y regresar a <b>EXTRACCIÓN</b> (+55 pts).</p>
+              </div>
+            </div>
+            <div class="howto-step">
+              <span class="step-num danger">2</span>
+              <div>
+                <strong>Eliminación al instante</strong>
+                <p>Si un agente toca un <b>láser rojo</b> o entra en el cono de un <b>guardia/cámara</b>, queda eliminado (<b>-20 pts</b>). ¡Los pilares bloquean la visión!</p>
+              </div>
+            </div>
+            <div class="howto-step">
+              <span class="step-num gold">3</span>
+              <div>
+                <strong>Sigilo aprendido por DQN</strong>
+                <p>Con sus <b>8 rayos LIDAR</b> y temporizador láser, la IA aprende cuándo <b>ESPERAR (WAIT)</b> detrás de un pilar y cuándo correr.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: SCIENTIFIC RL TELEMETRY + TIMELINE ("Qué pasó") + CHECKPOINTS -->
+      <aside class="dashboard-col">
+        <!-- KPI STRIP -->
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Episodio (Ronda)</span>
+            <strong class="kpi-val" id="kpi-episode">0</strong>
+            <span class="kpi-sub" id="kpi-train-steps">0 pasos grad.</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Mejor Escape %</span>
+            <strong class="kpi-val emerald" id="kpi-best-escape">0%</strong>
+            <span class="kpi-sub" id="kpi-total-escapes">0 escapes · 0 ◆</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Exploración (ε)</span>
+            <strong class="kpi-val gold" id="kpi-epsilon">0.950</strong>
+            <div class="mini-bar"><div id="eps-bar" class="mini-bar-fill gold" style="width:95%"></div></div>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Loss DQN / Buffer</span>
+            <strong class="kpi-val cyan" id="kpi-loss">0.000</strong>
+            <span class="kpi-sub" id="kpi-buffer">0.0k / 75k exp.</span>
+          </div>
+        </div>
+
+        <!-- REWARD & ESCAPE CURVE -->
+        <div class="panel-card">
+          <div class="panel-head">
+            <h3>Curva de Aprendizaje (RL en vivo)</h3>
+            <div class="legend">
+              <span><i class="dot gold"></i>Media</span>
+              <span><i class="dot cyan"></i>Recomp.</span>
+              <span><i class="dot emerald"></i>Escape %</span>
+            </div>
+          </div>
+          <canvas id="chart-canvas" width="400" height="140"></canvas>
+        </div>
+
+        <!-- LIVE PYTORCH BRAIN -->
+        <div class="panel-card brain-panel">
+          <div class="panel-head">
+            <h3>Cerebro PyTorch en Vivo</h3>
+            <div class="brain-meta">
+              <span class="tag" id="hud-vval">V(s): 0.0</span>
+              <span class="tag action-tag" id="hud-action">ACT: WAIT</span>
+            </div>
+          </div>
+          <div class="brain-split">
+            <div class="compass-wrap">
+              <canvas id="compass-canvas" width="150" height="148"></canvas>
+              <div class="sub-caption">Valores Q(s, a)</div>
+            </div>
+            <div class="net-wrap">
+              <canvas id="net-canvas" width="225" height="148"></canvas>
+              <div class="sub-caption">Red Dueling: 32 → 128 → 128 → 9</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TABBED BOTTOM DECK: "📜 Qué Pasó (Bitácora)" & "💾 Modelos (.pt)" -->
+        <div class="panel-card deck-card">
+          <div class="deck-tabs">
+            <button class="deck-tab active" data-tab="log">📜 Qué Pasó (Bitácora)</button>
+            <button class="deck-tab" data-tab="models">💾 Modelos (.pt)</button>
+          </div>
+
+          <!-- TAB 1: LIVE EVENT & ROUND HISTORY LOG -->
+          <div class="deck-pane active" id="pane-log">
+            <div class="last-round-box" id="last-round-summary">
+              <div class="lr-title">📊 Resumen de la última ronda</div>
+              <div class="lr-body">Aún corriendo la Ronda #1. Cuando terminen los agentes, aquí verás el balance comparado con rondas anteriores.</div>
+            </div>
+            <div class="timeline-feed" id="timeline-feed">
+              <div class="tl-empty">Esperando los primeros eventos del museo...</div>
+            </div>
+          </div>
+
+          <!-- TAB 2: MODEL CHECKPOINTS -->
+          <div class="deck-pane" id="pane-models">
+            <div class="ckpt-intro">
+              Guarda los pesos de PyTorch (<code>.pt</code>) o carga un cerebro ya entrenado para demostrarlo sin esperar.
+            </div>
+            <div class="ckpt-row">
+              <input id="input-model-name" type="text" placeholder="ej: museo_nivel1" value="museo_nivel1" />
+              <button id="btn-save-model" class="mini-btn primary">💾 Guardar</button>
+            </div>
+            <div class="ckpt-row">
+              <select id="sel-models" class="mini-select full">
+                <option value="">— Sin modelos guardados —</option>
+              </select>
+              <button id="btn-load-model" class="mini-btn">📂 Cargar</button>
+            </div>
+            <div class="ckpt-footer">
+              <button id="btn-reset-brain" class="mini-danger-btn">🔄 Reiniciar Red desde Cero</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- PRESENTATION GUIDE MODAL -->
+  <div id="guide-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>📘 Guía Técnica para tu Exposición — HEIST RL</h2>
+        <button id="btn-close-guide" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="lead">
+          <strong>HEIST RL: Escape del Museo Láser</strong> entrena un escuadrón paralelo de agentes autónomos mediante
+          <strong>Aprendizaje por Refuerzo Profundo (Double Dueling DQN en PyTorch)</strong>. Cada colisión con un láser o detección por un guardia/cámara elimina al agente en esa ronda.
+        </p>
+
+        <div class="guide-grid">
+          <div class="guide-box">
+            <h4>1. Espacio de Estados (S — 32 variables)</h4>
+            <ul>
+              <li><strong>Objetivo y proximidad (6):</strong> flujo geodésico (BFS) hacia el Diamante o Salida, distancia normalizada, bandera <code>tiene_diamante</code> y cercanía al láser/vigilante más próximo (invariante a la traslación).</li>
+              <li><strong>Sensores LIDAR 8-dir (16):</strong> 8 distancias a paredes/pilares + 8 intensidades de peligro (láser activo, advertencia, conos de visión).</li>
+              <li><strong>Temporización y Amenazas (10):</strong> vector relativo, estado y fase del láser más cercano; posición y orientación del guardia/cámara más cercano; alerta inminente y tiempo restante.</li>
+            </ul>
+          </div>
+
+          <div class="guide-box">
+            <h4>2. Acciones (A — 9 discretas)</h4>
+            <p><code>0: ESPERAR (Sigilo)</code> y 8 direcciones de movimiento (<code>N, NE, E, SE, S, SW, W, NW</code>). La acción <strong>ESPERAR</strong> permite a la IA ocultarse detrás de pilares y esperar a que un láser se apague o un guardia gire.</p>
+
+            <h4>3. Función de Recompensa (R)</h4>
+            <table class="reward-table">
+              <tr><td>Avance geodésico hacia meta</td><td class="pos">+0.08 × Δdist</td></tr>
+              <tr><td>Robar el Diamante ◆</td><td class="pos">+28.0</td></tr>
+              <tr><td>Escape limpio en Extracción ✓</td><td class="pos">+55.0</td></tr>
+              <tr><td>Eliminado (láser / guardia / cámara)</td><td class="neg">-20.0</td></tr>
+              <tr><td>Costo por paso / roce muro</td><td class="neg">-0.025 / -0.08</td></tr>
+            </table>
+          </div>
+        </div>
+
+        <div class="guide-box full">
+          <h4>4. Algoritmo: Double Dueling DQN (PyTorch) + Domain Randomization</h4>
+          <p>
+            La red separa el valor intrínseco del estado <strong>V(s)</strong> de la ventaja relativa de cada acción <strong>A(s, a)</strong>:
+            <code>Q(s, a) = V(s) + (A(s, a) - promedio(A(s, ·)))</code>.
+            Para evitar sobreestimación, el objetivo Bellman usa <strong>Double DQN</strong> con actualizaciones suaves Polyak (<code>τ = 0.006</code>), <code>γ = 0.985</code>, memoria de repetición (75,000 experiencias) y aleatorización de fases iniciales (<em>Domain Randomization</em>) para que aprenda sigilo reactivo real.
+          </p>
+        </div>
+
+        <div class="guide-box full tip-box">
+          <h4>💡 Guion rápido de 2 minutos frente al profesor</h4>
+          <ol>
+            <li>Muestra la IA recién iniciada (<code>ε ≈ 0.95</code>): señala en el <strong>Narrador en vivo</strong> y la <strong>Bitácora</strong> cómo los agentes son eliminados por los láseres y guardias.</li>
+            <li>Presiona <strong>⚡ Entrenar +40 Ep.</strong> (o usa el botón <strong>🏆 Cargar IA Entrenada</strong>) y muestra cómo sube la curva de recompensa.</li>
+            <li>Activa <strong>🎯 Solo Demo (ε=0)</strong> y <strong>LIDAR</strong>: observa en la brújula $Q(s,a)$ cómo la IA elige <code>WAIT</code> frente al láser y cruza al apagarse.</li>
+            <li>Usa el <strong>🛠️ Editor en Vivo</strong> para poner un pilar o láser frente al profe, y desafíalo en <strong>🎮 Humano vs IA</strong>.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/audio.js"></script>
+  <script src="/static/renderer.js"></script>
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
