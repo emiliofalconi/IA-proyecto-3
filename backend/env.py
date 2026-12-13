@@ -182,8 +182,22 @@ class MuseumHeistEnv:
         self.reset()
 
     def _rebuild_geodesic(self) -> None:
-        self.diamond_field = GeodesicField(self.map.diamond, self.map.obstacles, AGENT_RADIUS)
-        self.exit_field = GeodesicField(self.map.exit_pos, self.map.obstacles, AGENT_RADIUS)
+        self.diamond_field = GeodesicField(
+            self.map.diamond,
+            self.map.obstacles,
+            AGENT_RADIUS,
+            lasers=self.map.lasers,
+            guards=self.map.guards,
+            cameras=self.map.cameras,
+        )
+        self.exit_field = GeodesicField(
+            self.map.exit_pos,
+            self.map.obstacles,
+            AGENT_RADIUS,
+            lasers=self.map.lasers,
+            guards=self.map.guards,
+            cameras=self.map.cameras,
+        )
 
     def load_level(self, level_id: int) -> None:
         self.level_id = level_id
@@ -307,6 +321,7 @@ class MuseumHeistEnv:
                 phase_offset=(self._custom_counter * 17) % 80,
             )
         )
+        self._rebuild_geodesic()
         return True
 
     def add_camera(self, x: float, y: float) -> bool:
@@ -330,6 +345,7 @@ class MuseumHeistEnv:
         cr = CameraRuntime(spec=spec)
         cr.update(self.step_count + self.phase_shift)
         self.cameras.append(cr)
+        self._rebuild_geodesic()
         return True
 
     def remove_near(self, x: float, y: float) -> bool:
@@ -343,12 +359,14 @@ class MuseumHeistEnv:
             d, _, _ = dist_point_to_segment(x, y, ls.x1, ls.y1, ls.x2, ls.y2)
             if d < 24.0:
                 self.map.lasers.pop(i)
+                self._rebuild_geodesic()
                 return True
         for i, cs in enumerate(self.map.cameras):
             if math.hypot(x - cs.x, y - cs.y) < 28.0:
                 self.map.cameras.pop(i)
                 if i < len(self.cameras):
                     self.cameras.pop(i)
+                self._rebuild_geodesic()
                 return True
         return False
 
@@ -441,8 +459,8 @@ class MuseumHeistEnv:
                         danger = val
                         danger_dist = min(danger_dist, t)
 
-            # Sample 3 key distances along the ray for vision cone detection
-            for sd in (26.0, 74.0, 134.0):
+            # Sample 7 distances along the ray so narrow vision cones never slip between gaps
+            for sd in (22.0, 46.0, 72.0, 100.0, 130.0, 162.0, 196.0):
                 if sd >= w_dist:
                     break
                 sx = a.x + rx * sd
@@ -486,7 +504,7 @@ class MuseumHeistEnv:
             if d < 28.0 and (active or warning):
                 in_danger_soon = 1.0
 
-        if best_l_dist < 1e8:
+        if best_l_dist <= 240.0:
             obs[4] = min(1.0, best_l_dist / 220.0)
             obs[22] = max(-1.0, min(1.0, best_l_dx / 220.0))
             obs[23] = max(-1.0, min(1.0, best_l_dy / 220.0))
@@ -494,6 +512,7 @@ class MuseumHeistEnv:
             obs[25] = best_l_phase
         else:
             obs[4] = 1.0
+            obs[24] = -0.5
 
         # Nearest guard or camera features (indices 5, 26..29)
         best_w_dist = 1e9
@@ -516,7 +535,7 @@ class MuseumHeistEnv:
                 best_w_fx = math.cos(c.facing)
                 best_w_fy = math.sin(c.facing)
 
-        if best_w_dist < 1e8:
+        if best_w_dist <= 260.0:
             obs[5] = min(1.0, best_w_dist / 250.0)
             obs[26] = max(-1.0, min(1.0, best_w_dx / 250.0))
             obs[27] = max(-1.0, min(1.0, best_w_dy / 250.0))
@@ -606,14 +625,11 @@ class MuseumHeistEnv:
         if bumped:
             reward -= 0.08
 
-        # Potential-based geodesic progress reward
+        # Potential-based geodesic progress reward (symmetric so safe detours aren't over-penalized)
         field_obj = self.exit_field if a.has_diamond else self.diamond_field
         new_geo = field_obj.query(a.x, a.y)
         delta = a.prev_geo_dist - new_geo
-        if delta > 0:
-            reward += delta * 0.08
-        else:
-            reward += delta * 0.095
+        reward += delta * 0.085
         a.prev_geo_dist = new_geo
 
         # 1. Check Active Laser Elimination (both endpoint proximity & sweep crossing)
@@ -665,6 +681,15 @@ class MuseumHeistEnv:
                 if record_events:
                     self.events.append({"type": "elim", "cause": "camera", "x": round(a.x, 1), "y": round(a.y, 1), "agent_id": a.id, "human": a.is_human})
                 return reward, True
+
+        # 3b. Gentle stealth buffer warning before instant elimination
+        near_laser = any(
+            (active or warning) and dist_point_to_segment(a.x, a.y, ls.x1, ls.y1, ls.x2, ls.y2)[0] < 24.0
+            for ls, active, warning, _ in laser_states
+        )
+        near_cone = self._point_in_any_vision_cone(a.x, a.y, pad=22.0)
+        if near_laser or near_cone:
+            reward -= 0.02 if action == 0 else 0.08
 
         # 4. Check Diamond Pickup
         if not a.has_diamond:

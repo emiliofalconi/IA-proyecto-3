@@ -152,6 +152,7 @@ class DoubleDuelingDQNAgent:
         self.replay = ReplayBuffer(capacity=buffer_capacity, state_dim=state_dim)
 
         self.train_steps: int = 0
+        self._lr_steps: int = 0
         self.episodes_trained: int = 0
         self.last_loss: float = 0.0
         self.smooth_loss: float = 0.0
@@ -167,19 +168,25 @@ class DoubleDuelingDQNAgent:
         self.replay.clear()
         self.epsilon = self.eps_start
         self.train_steps = 0
+        self._lr_steps = 0
         self.episodes_trained = 0
         self.last_loss = 0.0
         self.smooth_loss = 0.0
         self.total_transitions = 0
 
+    def on_map_changed(self) -> None:
+        """Clear stale experiences from the previous map and refresh exploration while keeping learned weights."""
+        self.replay.clear()
+        if not self.eval_mode and self.train_steps > 0:
+            self.epsilon = max(self.epsilon, 0.35)
+            self._lr_steps = min(self._lr_steps, 3000)
+            for pg in self.optimizer.param_groups:
+                pg["lr"] = max(pg["lr"], self.lr * 0.65)
+
     def decay_epsilon(self) -> None:
-        """Smooth exponential-linear epsilon decay per completed wave/episode."""
+        """Smooth exponential epsilon decay per completed wave/episode."""
         self.episodes_trained += 1
-        frac = min(1.0, self.episodes_trained / max(1, self.eps_decay_episodes))
-        # Cosine-ish fast drop then gentle floor so live training shows progress rapidly
-        self.epsilon = max(self.eps_min, self.eps_start * (0.972 ** self.episodes_trained))
-        if frac >= 1.0:
-            self.epsilon = max(self.eps_min, self.epsilon)
+        self.epsilon = max(self.eps_min, self.epsilon * 0.972)
 
     def select_actions(
         self, obs: np.ndarray, alive_mask: np.ndarray
@@ -283,9 +290,10 @@ class DoubleDuelingDQNAgent:
 
             loss_val = float(loss.item())
             self.train_steps += 1
+            self._lr_steps += 1
             # Smoothly anneal learning rate from lr down to 0.25*lr for rock-solid late stability
-            if self.train_steps % 250 == 0:
-                decay = max(0.25, 1.0 - (self.train_steps / 9000.0) * 0.75)
+            if self._lr_steps % 250 == 0:
+                decay = max(0.25, 1.0 - (self._lr_steps / 9000.0) * 0.75)
                 for pg in self.optimizer.param_groups:
                     pg["lr"] = self.lr * decay
             self.last_loss = loss_val

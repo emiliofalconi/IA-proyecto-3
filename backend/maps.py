@@ -5,6 +5,7 @@ for HEIST RL — Escape del Museo Láser.
 
 from __future__ import annotations
 
+import heapq
 import math
 import random
 from collections import deque
@@ -543,14 +544,23 @@ def build_vision_polygon(
 
 
 class GeodesicField:
-    """Precomputed shortest wall-respecting distance field to a goal point."""
+    """Precomputed shortest wall- and hazard-aware distance field to a goal point."""
 
-    def __init__(self, target: Tuple[float, float], obstacles: List[RectObstacle], agent_pad: float = 11.0):
+    def __init__(
+        self,
+        target: Tuple[float, float],
+        obstacles: List[RectObstacle],
+        agent_pad: float = 11.0,
+        lasers: Optional[List[LaserSpec]] = None,
+        guards: Optional[List[GuardSpec]] = None,
+        cameras: Optional[List[CameraSpec]] = None,
+    ):
         self.cols = GRID_COLS
         self.rows = GRID_ROWS
         self.cell = GRID_CELL
         self.dist = [[9999.0] * self.cols for _ in range(self.rows)]
         self.blocked = [[False] * self.cols for _ in range(self.rows)]
+        self.hazard = [[0.0] * self.cols for _ in range(self.rows)]
 
         for r in range(self.rows):
             cy = (r + 0.5) * self.cell
@@ -568,14 +578,63 @@ class GeodesicField:
                     if point_in_rect(cx, cy, obs, pad=agent_pad * 0.65):
                         self.blocked[r][c] = True
                         break
+                if self.blocked[r][c]:
+                    continue
+
+                # Soft hazard costs encourage routing around guards, cameras, and bypassable lasers
+                # while keeping every valid corridor passable when no detour exists.
+                pen = 0.0
+                if lasers:
+                    for ls in lasers:
+                        d_l, _, _ = dist_point_to_segment(cx, cy, ls.x1, ls.y1, ls.x2, ls.y2)
+                        if d_l <= 18.0:
+                            pen = max(pen, 0.35)
+                            break
+
+                if guards:
+                    guard_pen = 0.0
+                    for g in guards:
+                        wps = g.waypoints
+                        if not wps:
+                            continue
+                        best_d = 1e9
+                        best_px, best_py = wps[0]
+                        seg_count = len(wps) if len(wps) > 2 else max(0, len(wps) - 1)
+                        if seg_count == 0:
+                            best_d = math.hypot(cx - wps[0][0], cy - wps[0][1])
+                        else:
+                            for idx in range(seg_count):
+                                p_a = wps[idx]
+                                p_b = wps[(idx + 1) % len(wps)]
+                                d_g, px, py = dist_point_to_segment(cx, cy, p_a[0], p_a[1], p_b[0], p_b[1])
+                                if d_g < best_d:
+                                    best_d = d_g
+                                    best_px, best_py = px, py
+                        if best_d <= 56.0 and has_line_of_sight(best_px, best_py, cx, cy, obstacles):
+                            guard_pen = max(guard_pen, 0.65)
+                    pen += guard_pen
+
+                if cameras:
+                    cam_pen = 0.0
+                    for cam in cameras:
+                        dc = math.hypot(cx - cam.x, cy - cam.y)
+                        if dc <= cam.view_range + 4.0:
+                            ang = math.degrees(math.atan2(cy - cam.y, cx - cam.x))
+                            diff = abs((ang - cam.base_angle_deg + 180.0) % 360.0 - 180.0)
+                            if diff <= cam.sweep_deg + cam.fov_deg * 0.5:
+                                if has_line_of_sight(cam.x, cam.y, cx, cy, obstacles):
+                                    cam_pen = max(cam_pen, 0.45)
+                    pen += cam_pen
+
+                self.hazard[r][c] = min(1.2, pen)
 
         tc = max(0, min(self.cols - 1, int(target[0] // self.cell)))
         tr = max(0, min(self.rows - 1, int(target[1] // self.cell)))
         self.blocked[tr][tc] = False
         self.dist[tr][tc] = 0.0
 
-        # 8-connected Dijkstra-like BFS with exact Euclidean edge weights (1.0 and sqrt(2))
-        q: deque[Tuple[int, int]] = deque([(tr, tc)])
+        # 8-connected Dijkstra with Euclidean edge weights + soft hazard costs
+        pq: List[Tuple[float, int, int]] = [(0.0, tr, tc)]
         neighbors = [
             (-1, 0, 1.0),
             (1, 0, 1.0),
@@ -586,16 +645,19 @@ class GeodesicField:
             (1, -1, 1.4142),
             (1, 1, 1.4142),
         ]
-        while q:
-            r, c = q.popleft()
-            base_d = self.dist[r][c]
+        while pq:
+            base_d, r, c = heapq.heappop(pq)
+            if base_d > self.dist[r][c] + 1e-6:
+                continue
+            h_cur = self.hazard[r][c]
             for dr, dc, cost in neighbors:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < self.rows and 0 <= nc < self.cols and not self.blocked[nr][nc]:
-                    nd = base_d + cost
+                    step_cost = cost * (1.0 + 0.5 * (h_cur + self.hazard[nr][nc]))
+                    nd = base_d + step_cost
                     if nd + 1e-5 < self.dist[nr][nc]:
                         self.dist[nr][nc] = nd
-                        q.append((nr, nc))
+                        heapq.heappush(pq, (nd, nr, nc))
 
         self.max_finite = max(
             (d for row in self.dist for d in row if d < 9000.0),

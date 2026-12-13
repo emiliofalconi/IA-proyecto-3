@@ -174,7 +174,10 @@ class SimulationController:
                     self.speed = val
             elif cmd == "set_level":
                 lvl = int(data.get("level", 1))
+                changed = (self.env.level_id != lvl) or (self.env.seed is not None)
                 self.env.load_level(lvl)
+                if changed and not self.agent.eval_mode:
+                    self.agent.on_map_changed()
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = f"Nivel {lvl} cargado: {self.env.map.name}"
             elif cmd == "generate_world":
@@ -184,7 +187,10 @@ class SimulationController:
                 except (TypeError, ValueError):
                     toast = "Semilla inválida: ingresa un número entero"
                 else:
+                    changed = (self.env.level_id != 0) or (self.env.seed != seed_val)
                     self.env.load_procedural(seed_val)
+                    if changed and not self.agent.eval_mode:
+                        self.agent.on_map_changed()
                     self.obs = self.env.get_observations(record_focused_rays=True)
                     toast = f"Mapa procedural generado (Semilla: {seed_val})"
             elif cmd == "set_squad":
