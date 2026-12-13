@@ -30,10 +30,26 @@
         </div>
       </div>
 
-      <div class="level-tabs" role="tablist" aria-label="Niveles del museo">
-        <button class="lvl-btn active" data-level="1">Nivel 1 · Galería</button>
-        <button class="lvl-btn" data-level="2">Nivel 2 · Bóveda</button>
-        <button class="lvl-btn" data-level="3">Nivel 3 · Experto</button>
+      <div class="level-tabs-wrap">
+        <div class="level-tabs" role="tablist" aria-label="Niveles del museo">
+          <button class="lvl-btn active" data-level="1">Nivel 1 · Galería</button>
+          <button class="lvl-btn" data-level="2">Nivel 2 · Bóveda</button>
+          <button class="lvl-btn" data-level="3">Nivel 3 · Experto</button>
+          <button class="lvl-btn lvl-gen-btn" id="btn-gen-world" data-level="0" type="button" aria-expanded="false" aria-controls="gen-world-popover">Generar mundo</button>
+        </div>
+
+        <div id="gen-world-popover" class="gen-popover hidden" role="dialog" aria-labelledby="gen-popover-title">
+          <h3 id="gen-popover-title" class="gen-popover-title">Insertar Semilla</h3>
+          <input
+            id="input-seed"
+            class="gen-seed-input"
+            type="number"
+            step="1"
+            placeholder="Ej: 12345"
+            aria-label="Insertar Semilla"
+          />
+          <button id="btn-generate-map" class="gen-submit-btn" type="button">Generar mapa</button>
+        </div>
       </div>
 
       <div class="top-actions">

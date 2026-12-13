@@ -25,6 +25,7 @@ from .maps import (
     WORLD_H,
     WORLD_W,
     build_level,
+    build_procedural_level,
     build_vision_polygon,
     circle_hits_rect,
     dist_point_to_segment,
@@ -156,6 +157,7 @@ class MuseumHeistEnv:
 
     def __init__(self, level_id: int = 1, num_agents: int = 12):
         self.level_id = level_id
+        self.seed: Optional[int] = None
         self.num_agents = max(1, min(24, num_agents))
         self.base_map: MuseumMap = build_level(level_id)
         self.map: MuseumMap = self.base_map.clone()
@@ -185,7 +187,17 @@ class MuseumHeistEnv:
 
     def load_level(self, level_id: int) -> None:
         self.level_id = level_id
+        self.seed = None
         self.base_map = build_level(level_id)
+        self.map = self.base_map.clone()
+        self._rebuild_geodesic()
+        self.reset()
+
+    def load_procedural(self, seed: int) -> None:
+        """Load a deterministically generated procedural map for the given numeric seed."""
+        self.level_id = 0
+        self.seed = int(seed)
+        self.base_map = build_procedural_level(self.seed)
         self.map = self.base_map.clone()
         self._rebuild_geodesic()
         self.reset()
@@ -842,6 +854,7 @@ class MuseumHeistEnv:
             "width": self.map.width,
             "height": self.map.height,
             "level_id": self.level_id,
+            "seed": self.map.seed,
             "level_name": self.map.name,
             "level_subtitle": self.map.subtitle,
             "level_difficulty": self.map.difficulty,

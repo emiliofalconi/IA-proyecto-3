@@ -6,9 +6,10 @@ for HEIST RL — Escape del Museo Láser.
 from __future__ import annotations
 
 import math
+import random
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 WORLD_W = 900.0
 WORLD_H = 560.0
@@ -126,6 +127,7 @@ class MuseumMap:
     cameras: List[CameraSpec] = field(default_factory=list)
     width: float = WORLD_W
     height: float = WORLD_H
+    seed: Optional[int] = None
 
     def clone(self) -> "MuseumMap":
         return MuseumMap(
@@ -152,6 +154,7 @@ class MuseumMap:
             cameras=[CameraSpec(**c.__dict__) for c in self.cameras],
             width=self.width,
             height=self.height,
+            seed=self.seed,
         )
 
 
@@ -631,3 +634,488 @@ class GeodesicField:
         if norm < 1e-5:
             return 0.0, 0.0
         return dx / norm, dy / norm
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Procedural Museum Map Generator (Seed-based)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _rects_too_close(a: RectObstacle, b: RectObstacle, min_gap: float) -> bool:
+    """Return True if two rectangles overlap or leave less than min_gap clearance."""
+    return not (
+        a.x + a.w + min_gap <= b.x
+        or b.x + b.w + min_gap <= a.x
+        or a.y + a.h + min_gap <= b.y
+        or b.y + b.h + min_gap <= a.y
+    )
+
+
+def _point_clear(px: float, py: float, obstacles: List[RectObstacle], pad: float) -> bool:
+    """Return True if point is inside playable museum margins and outside padded obstacles."""
+    if (
+        px < WALL_MARGIN + pad
+        or px > WORLD_W - WALL_MARGIN - pad
+        or py < WALL_MARGIN + pad
+        or py > WORLD_H - WALL_MARGIN - pad
+    ):
+        return False
+    return not any(point_in_rect(px, py, obs, pad=pad) for obs in obstacles)
+
+
+def _segment_clear(
+    x1: float, y1: float, x2: float, y2: float, obstacles: List[RectObstacle], pad: float
+) -> bool:
+    """Return True if every sampled point along segment (x1,y1)-(x2,y2) has pad clearance."""
+    length = math.hypot(x2 - x1, y2 - y1)
+    steps = max(2, int(math.ceil(length / 12.0)))
+    for i in range(steps + 1):
+        t = i / steps
+        if not _point_clear(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, obstacles, pad):
+            return False
+    return True
+
+
+def _is_layout_navigable(
+    spawn: Tuple[float, float],
+    diamond: Tuple[float, float],
+    exit_pos: Tuple[float, float],
+    obstacles: List[RectObstacle],
+) -> bool:
+    """Verify via BFS geodesic fields that spawn->diamond and diamond->exit are solvable."""
+    d_field = GeodesicField(diamond, obstacles, agent_pad=11.0)
+    e_field = GeodesicField(exit_pos, obstacles, agent_pad=11.0)
+
+    if d_field.query(*spawn) > 1900.0 or e_field.query(*diamond) > 1900.0:
+        return False
+
+    # Ensure the spawn area isn't trapped in a tight dead-end pocket
+    reachable_neighbors = 0
+    for dx in (-20.0, 0.0, 20.0):
+        for dy in (-20.0, 0.0, 20.0):
+            nx, ny = spawn[0] + dx, spawn[1] + dy
+            if _point_clear(nx, ny, obstacles, pad=11.0) and d_field.query(nx, ny) < 1900.0:
+                reachable_neighbors += 1
+    return reachable_neighbors >= 5
+
+
+def _choose_anchor_points(
+    rng: random.Random,
+) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+    """Pick varied spawn, diamond, and extraction coordinates with safe spacing."""
+    left_x = (WALL_MARGIN + 52.0, WALL_MARGIN + 125.0)
+    right_x = (WORLD_W - WALL_MARGIN - 125.0, WORLD_W - WALL_MARGIN - 52.0)
+    mid_x = (WORLD_W * 0.42, WORLD_W * 0.62)
+    top_y = (WALL_MARGIN + 52.0, WALL_MARGIN + 135.0)
+    mid_y = (WORLD_H * 0.36, WORLD_H * 0.64)
+    bot_y = (WORLD_H - WALL_MARGIN - 135.0, WORLD_H - WALL_MARGIN - 52.0)
+
+    archetypes = [
+        # Classic left-to-right heist, exit opposite corner on left
+        (left_x, mid_y, right_x, mid_y, left_x, top_y),
+        # Right-to-left reverse heist
+        (right_x, mid_y, left_x, mid_y, right_x, bot_y),
+        # Diagonal bottom-left to top-right
+        (left_x, bot_y, right_x, top_y, left_x, top_y),
+        # Diagonal top-left to bottom-right
+        (left_x, top_y, right_x, bot_y, right_x, top_y),
+        # Central vault heist: enter left, steal from deep right-center, escape bottom-left
+        (left_x, top_y, right_x, mid_y, left_x, bot_y),
+        # South-to-north cross-gallery heist
+        (mid_x, bot_y, mid_x, top_y, left_x, bot_y),
+    ]
+    sx_r, sy_r, dx_r, dy_r, ex_r, ey_r = rng.choice(archetypes)
+
+    for _ in range(40):
+        spawn = (round(rng.uniform(*sx_r), 1), round(rng.uniform(*sy_r), 1))
+        diamond = (round(rng.uniform(*dx_r), 1), round(rng.uniform(*dy_r), 1))
+        exit_pos = (round(rng.uniform(*ex_r), 1), round(rng.uniform(*ey_r), 1))
+        if (
+            math.hypot(diamond[0] - spawn[0], diamond[1] - spawn[1]) >= 340.0
+            and math.hypot(diamond[0] - exit_pos[0], diamond[1] - exit_pos[1]) >= 250.0
+            and math.hypot(spawn[0] - exit_pos[0], spawn[1] - exit_pos[1]) >= 145.0
+        ):
+            return spawn, diamond, exit_pos
+
+    return (85.0, 280.0), (785.0, 280.0), (85.0, 100.0)
+
+
+def _generate_obstacles(
+    rng: random.Random,
+    spawn: Tuple[float, float],
+    diamond: Tuple[float, float],
+    exit_pos: Tuple[float, float],
+) -> List[RectObstacle]:
+    """Generate varied museum walls, display cases, and pillars while preserving solvability."""
+    target_count = rng.randint(3, 9)
+    obstacles: List[RectObstacle] = []
+    anchors = (spawn, diamond, exit_pos)
+
+    for _ in range(140):
+        if len(obstacles) >= target_count:
+            break
+
+        kind = rng.choices(["display", "pillar", "wall"], weights=[0.42, 0.35, 0.23])[0]
+        if kind == "pillar":
+            w = round(rng.uniform(42.0, 66.0), 1)
+            h = round(rng.uniform(42.0, 66.0), 1)
+        elif kind == "display":
+            if rng.random() < 0.55:
+                w = round(rng.uniform(48.0, 70.0), 1)
+                h = round(rng.uniform(80.0, 130.0), 1)
+            else:
+                w = round(rng.uniform(80.0, 130.0), 1)
+                h = round(rng.uniform(48.0, 70.0), 1)
+        else:
+            if rng.random() < 0.55:
+                w = round(rng.uniform(36.0, 48.0), 1)
+                h = round(rng.uniform(120.0, 200.0), 1)
+            else:
+                w = round(rng.uniform(120.0, 200.0), 1)
+                h = round(rng.uniform(36.0, 48.0), 1)
+
+        # Optionally anchor walls to the outer museum perimeter for clean corridors
+        if kind == "wall" and rng.random() < 0.45:
+            edge = rng.choice(["top", "bottom", "left", "right"])
+            if edge == "top":
+                x = round(rng.uniform(WALL_MARGIN + 70.0, WORLD_W - WALL_MARGIN - w - 70.0), 1)
+                y = WALL_MARGIN
+            elif edge == "bottom":
+                x = round(rng.uniform(WALL_MARGIN + 70.0, WORLD_W - WALL_MARGIN - w - 70.0), 1)
+                y = round(WORLD_H - WALL_MARGIN - h, 1)
+            elif edge == "left":
+                x = WALL_MARGIN
+                y = round(rng.uniform(WALL_MARGIN + 70.0, WORLD_H - WALL_MARGIN - h - 70.0), 1)
+            else:
+                x = round(WORLD_W - WALL_MARGIN - w, 1)
+                y = round(rng.uniform(WALL_MARGIN + 70.0, WORLD_H - WALL_MARGIN - h - 70.0), 1)
+        else:
+            min_x = WALL_MARGIN + 46.0
+            max_x = WORLD_W - WALL_MARGIN - w - 46.0
+            min_y = WALL_MARGIN + 46.0
+            max_y = WORLD_H - WALL_MARGIN - h - 46.0
+            if min_x >= max_x or min_y >= max_y:
+                continue
+            x = round(rng.uniform(min_x, max_x), 1)
+            y = round(rng.uniform(min_y, max_y), 1)
+
+        cand = RectObstacle(f"po{len(obstacles) + 1}", x, y, w, h, kind)
+
+        # Keep generous clearance around spawn, diamond, and exit
+        if any(point_in_rect(px, py, cand, pad=54.0) for px, py in anchors):
+            continue
+
+        # Leave navigable corridors between interior blocks
+        if any(_rects_too_close(cand, existing, min_gap=44.0) for existing in obstacles):
+            continue
+
+        trial = obstacles + [cand]
+        if _is_layout_navigable(spawn, diamond, exit_pos, trial):
+            obstacles.append(cand)
+
+    return obstacles
+
+
+def _generate_lasers(
+    rng: random.Random,
+    target_count: int,
+    spawn: Tuple[float, float],
+    diamond: Tuple[float, float],
+    exit_pos: Tuple[float, float],
+    obstacles: List[RectObstacle],
+) -> List[LaserSpec]:
+    """Generate timed laser barriers anchored cleanly between walls/obstacles or across halls."""
+    lasers: List[LaserSpec] = []
+    anchors = (spawn, diamond, exit_pos)
+
+    def _valid_laser(x1: float, y1: float, x2: float, y2: float) -> bool:
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < 60.0 or length > 220.0:
+            return False
+        for px, py in anchors:
+            d, _, _ = dist_point_to_segment(px, py, x1, y1, x2, y2)
+            if d < 54.0:
+                return False
+        # Interior of beam (excluding emitter endpoints) must not cut inside an obstacle
+        for i in range(1, 8):
+            t = i / 8.0
+            bx = x1 + (x2 - x1) * t
+            by = y1 + (y2 - y1) * t
+            if any(point_in_rect(bx, by, obs, pad=4.0) for obs in obstacles):
+                return False
+        mx, my = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        for existing in lasers:
+            emx, emy = (existing.x1 + existing.x2) * 0.5, (existing.y1 + existing.y2) * 0.5
+            if math.hypot(mx - emx, my - emy) < 62.0:
+                return False
+        return True
+
+    # Collect natural gap candidates from obstacles to outer walls or neighboring obstacles
+    candidates: List[Tuple[float, float, float, float]] = []
+    for obs in obstacles:
+        cx = round(obs.x + obs.w * 0.5, 1)
+        cy = round(obs.y + obs.h * 0.5, 1)
+        candidates.append((cx, WALL_MARGIN, cx, obs.y))
+        candidates.append((cx, obs.y + obs.h, cx, WORLD_H - WALL_MARGIN))
+        candidates.append((WALL_MARGIN, cy, obs.x, cy))
+        candidates.append((obs.x + obs.w, cy, WORLD_W - WALL_MARGIN, cy))
+
+    for i, a in enumerate(obstacles):
+        for b in obstacles[i + 1 :]:
+            # Vertical gap between horizontally overlapping obstacles
+            ox1 = max(a.x, b.x)
+            ox2 = min(a.x + a.w, b.x + b.w)
+            if ox2 - ox1 >= 18.0:
+                mx = round((ox1 + ox2) * 0.5, 1)
+                if a.y + a.h < b.y:
+                    candidates.append((mx, a.y + a.h, mx, b.y))
+                elif b.y + b.h < a.y:
+                    candidates.append((mx, b.y + b.h, mx, a.y))
+            # Horizontal gap between vertically overlapping obstacles
+            oy1 = max(a.y, b.y)
+            oy2 = min(a.y + a.h, b.y + b.h)
+            if oy2 - oy1 >= 18.0:
+                my = round((oy1 + oy2) * 0.5, 1)
+                if a.x + a.w < b.x:
+                    candidates.append((a.x + a.w, my, b.x, my))
+                elif b.x + b.w < a.x:
+                    candidates.append((b.x + b.w, my, a.x, my))
+
+    rng.shuffle(candidates)
+    for x1, y1, x2, y2 in candidates:
+        if len(lasers) >= target_count:
+            break
+        if _valid_laser(x1, y1, x2, y2):
+            on_s = rng.randint(36, 46)
+            off_s = rng.randint(44, 56)
+            lasers.append(
+                LaserSpec(
+                    id=f"pl{len(lasers) + 1}",
+                    x1=round(x1, 1),
+                    y1=round(y1, 1),
+                    x2=round(x2, 1),
+                    y2=round(y2, 1),
+                    on_steps=on_s,
+                    off_steps=off_s,
+                    warn_steps=12,
+                    phase_offset=rng.randint(0, on_s + off_s - 1),
+                )
+            )
+
+    # Top up with open-corridor lasers if needed
+    for _ in range(80):
+        if len(lasers) >= target_count:
+            break
+        span = rng.uniform(80.0, 175.0)
+        if rng.random() < 0.55:
+            x = round(rng.uniform(WALL_MARGIN + 95.0, WORLD_W - WALL_MARGIN - 95.0), 1)
+            y1 = round(rng.uniform(WALL_MARGIN + 20.0, WORLD_H - WALL_MARGIN - span - 20.0), 1)
+            x1, x2, y2 = x, x, round(y1 + span, 1)
+        else:
+            y = round(rng.uniform(WALL_MARGIN + 65.0, WORLD_H - WALL_MARGIN - 65.0), 1)
+            x1 = round(rng.uniform(WALL_MARGIN + 40.0, WORLD_W - WALL_MARGIN - span - 40.0), 1)
+            y1, y2, x2 = y, y, round(x1 + span, 1)
+
+        if _valid_laser(x1, y1, x2, y2):
+            on_s = rng.randint(36, 46)
+            off_s = rng.randint(44, 56)
+            lasers.append(
+                LaserSpec(
+                    id=f"pl{len(lasers) + 1}",
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                    on_steps=on_s,
+                    off_steps=off_s,
+                    warn_steps=12,
+                    phase_offset=rng.randint(0, on_s + off_s - 1),
+                )
+            )
+
+    return lasers
+
+
+def _generate_guards(
+    rng: random.Random,
+    target_count: int,
+    spawn: Tuple[float, float],
+    obstacles: List[RectObstacle],
+) -> List[GuardSpec]:
+    """Generate 0..N patrolling guards whose waypoint loops avoid obstacles and spawn camping."""
+    guards: List[GuardSpec] = []
+    if target_count <= 0:
+        return guards
+
+    guard_pad = 18.0
+    for _ in range(180):
+        if len(guards) >= target_count:
+            break
+
+        x0 = round(rng.uniform(WALL_MARGIN + 55.0, WORLD_W - WALL_MARGIN - 55.0), 1)
+        y0 = round(rng.uniform(WALL_MARGIN + 45.0, WORLD_H - WALL_MARGIN - 45.0), 1)
+        if not _point_clear(x0, y0, obstacles, guard_pad):
+            continue
+
+        # Keep guards away from spawn so agents aren't caught immediately on tick 0
+        if math.hypot(x0 - spawn[0], y0 - spawn[1]) < 120.0:
+            continue
+
+        if any(math.hypot(x0 - g.waypoints[0][0], y0 - g.waypoints[0][1]) < 75.0 for g in guards):
+            continue
+
+        patrol_mode = rng.choice(["vertical", "horizontal", "box"])
+        if patrol_mode == "vertical":
+            dy = rng.choice([-1.0, 1.0]) * rng.uniform(110.0, 260.0)
+            y1 = round(max(WALL_MARGIN + 38.0, min(WORLD_H - WALL_MARGIN - 38.0, y0 + dy)), 1)
+            waypoints = [(x0, y0), (x0, y1)]
+        elif patrol_mode == "horizontal":
+            dx = rng.choice([-1.0, 1.0]) * rng.uniform(110.0, 260.0)
+            x1 = round(max(WALL_MARGIN + 45.0, min(WORLD_W - WALL_MARGIN - 45.0, x0 + dx)), 1)
+            waypoints = [(x0, y0), (x1, y0)]
+        else:
+            w = rng.uniform(85.0, 165.0) * rng.choice([-1.0, 1.0])
+            h = rng.uniform(75.0, 150.0) * rng.choice([-1.0, 1.0])
+            x1 = round(max(WALL_MARGIN + 45.0, min(WORLD_W - WALL_MARGIN - 45.0, x0 + w)), 1)
+            y1 = round(max(WALL_MARGIN + 38.0, min(WORLD_H - WALL_MARGIN - 38.0, y0 + h)), 1)
+            waypoints = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+        # Validate minimum span and clear line-of-movement along every patrol edge
+        valid = True
+        for idx in range(len(waypoints)):
+            p_a = waypoints[idx]
+            p_b = waypoints[(idx + 1) % len(waypoints)]
+            if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < 75.0:
+                valid = False
+                break
+            d_spawn, _, _ = dist_point_to_segment(spawn[0], spawn[1], p_a[0], p_a[1], p_b[0], p_b[1])
+            if d_spawn < 105.0:
+                valid = False
+                break
+            if not _segment_clear(p_a[0], p_a[1], p_b[0], p_b[1], obstacles, guard_pad):
+                valid = False
+                break
+
+        if not valid:
+            continue
+
+        guards.append(
+            GuardSpec(
+                id=f"pg{len(guards) + 1}",
+                waypoints=waypoints,
+                speed=round(rng.uniform(2.1, 3.0), 2),
+                fov_deg=round(rng.uniform(42.0, 56.0), 1),
+                view_range=round(rng.uniform(140.0, 178.0), 1),
+                pause_steps=rng.randint(6, 14),
+            )
+        )
+
+    return guards
+
+
+def _generate_cameras(
+    rng: random.Random,
+    target_count: int,
+    spawn: Tuple[float, float],
+    obstacles: List[RectObstacle],
+) -> List[CameraSpec]:
+    """Generate 0..N sweeping wall/pillar-mounted security cameras."""
+    cameras: List[CameraSpec] = []
+    if target_count <= 0:
+        return cameras
+
+    for _ in range(140):
+        if len(cameras) >= target_count:
+            break
+
+        wall = rng.choice(["top", "bottom", "left", "right"])
+        if wall == "top":
+            cx = round(rng.uniform(WALL_MARGIN + 55.0, WORLD_W - WALL_MARGIN - 55.0), 1)
+            cy = WALL_MARGIN + 10.0
+            base_ang = 90.0 + rng.uniform(-32.0, 32.0)
+        elif wall == "bottom":
+            cx = round(rng.uniform(WALL_MARGIN + 55.0, WORLD_W - WALL_MARGIN - 55.0), 1)
+            cy = WORLD_H - WALL_MARGIN - 10.0
+            base_ang = -90.0 + rng.uniform(-32.0, 32.0)
+        elif wall == "left":
+            cx = WALL_MARGIN + 10.0
+            cy = round(rng.uniform(WALL_MARGIN + 55.0, WORLD_H - WALL_MARGIN - 55.0), 1)
+            base_ang = rng.uniform(-32.0, 32.0)
+        else:
+            cx = WORLD_W - WALL_MARGIN - 10.0
+            cy = round(rng.uniform(WALL_MARGIN + 55.0, WORLD_H - WALL_MARGIN - 55.0), 1)
+            base_ang = 180.0 + rng.uniform(-32.0, 32.0)
+
+        if any(point_in_rect(cx, cy, obs, pad=10.0) for obs in obstacles):
+            continue
+        if any(math.hypot(cx - c.x, cy - c.y) < 105.0 for c in cameras):
+            continue
+
+        view_range = round(rng.uniform(155.0, 192.0), 1)
+        # Never spawn-camp the entrance
+        if math.hypot(cx - spawn[0], cy - spawn[1]) < view_range + 22.0:
+            if has_line_of_sight(cx, cy, spawn[0], spawn[1], obstacles):
+                continue
+
+        cameras.append(
+            CameraSpec(
+                id=f"pc{len(cameras) + 1}",
+                x=cx,
+                y=cy,
+                base_angle_deg=round(base_ang, 1),
+                sweep_deg=round(rng.uniform(32.0, 52.0), 1),
+                sweep_speed=round(rng.uniform(0.021, 0.032), 4),
+                fov_deg=round(rng.uniform(34.0, 44.0), 1),
+                view_range=view_range,
+                phase_offset=round(rng.uniform(0.0, math.tau), 2),
+            )
+        )
+
+    return cameras
+
+
+def build_procedural_level(seed: int) -> MuseumMap:
+    """Deterministically generate a playable museum heist map from a numeric seed."""
+    seed_int = int(seed)
+    rng = random.Random(seed_int)
+
+    spawn, diamond, exit_pos = _choose_anchor_points(rng)
+    obstacles = _generate_obstacles(rng, spawn, diamond, exit_pos)
+
+    # Allow 0, 1, 2, 3, or more guards and cameras (plus lasers)
+    num_guards = rng.randint(0, 4)
+    num_cameras = rng.randint(0, 4)
+    num_lasers = rng.randint(0, 5)
+    if num_guards == 0 and num_cameras == 0 and num_lasers == 0:
+        num_lasers = rng.randint(2, 4)
+
+    lasers = _generate_lasers(rng, num_lasers, spawn, diamond, exit_pos, obstacles)
+    guards = _generate_guards(rng, num_guards, spawn, obstacles)
+    cameras = _generate_cameras(rng, num_cameras, spawn, obstacles)
+
+    def _plural(n: int, singular: str, plural: str) -> str:
+        return f"{n} {singular if n == 1 else plural}"
+
+    subtitle = " · ".join(
+        [
+            _plural(len(obstacles), "bloque", "bloques"),
+            _plural(len(lasers), "láser", "láseres"),
+            _plural(len(guards), "guardia", "guardias"),
+            _plural(len(cameras), "cámara", "cámaras"),
+        ]
+    )
+
+    return MuseumMap(
+        level_id=0,
+        name=f"Semilla #{seed_int}",
+        subtitle=subtitle,
+        difficulty=f"Procedural · Semilla {seed_int}",
+        spawn=spawn,
+        diamond=diamond,
+        exit_pos=exit_pos,
+        obstacles=obstacles,
+        lasers=lasers,
+        guards=guards,
+        cameras=cameras,
+        seed=seed_int,
+    )

@@ -276,6 +276,9 @@
     document.querySelectorAll(".lvl-btn").forEach((btn) => {
       btn.classList.toggle("active", Number(btn.dataset.level) === r.level_id);
     });
+    if (r.level_id === 0 && r.seed !== null && r.seed !== undefined && document.activeElement !== $("input-seed")) {
+      $("input-seed").value = String(r.seed);
+    }
 
     // Wave pills
     $("hud-alive").textContent = `${r.alive_count}/${r.num_agents}`;
@@ -367,10 +370,58 @@
     });
   });
 
+  const genPopover = $("gen-world-popover");
+  const genBtn = $("btn-gen-world");
+  const seedInput = $("input-seed");
+
+  function setGenPopoverOpen(open) {
+    genPopover.classList.toggle("hidden", !open);
+    genBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      setTimeout(() => seedInput.focus(), 0);
+    }
+  }
+
+  function submitProceduralSeed() {
+    const raw = seedInput.value.trim();
+    if (!raw || !/^-?\d+$/.test(raw)) {
+      showToast("Ingresa una semilla numérica válida");
+      seedInput.focus();
+      return;
+    }
+    const seed = Number.parseInt(raw, 10);
+    send({ cmd: "generate_world", seed });
+    setGenPopoverOpen(false);
+  }
+
   document.querySelectorAll(".lvl-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      send({ cmd: "set_level", level: Number(btn.dataset.level) });
+      const lvl = Number(btn.dataset.level);
+      if (lvl === 0) {
+        const isClosed = genPopover.classList.contains("hidden");
+        setGenPopoverOpen(isClosed);
+        return;
+      }
+      setGenPopoverOpen(false);
+      send({ cmd: "set_level", level: lvl });
     });
+  });
+
+  $("btn-generate-map").addEventListener("click", submitProceduralSeed);
+  seedInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitProceduralSeed();
+    } else if (ev.key === "Escape") {
+      setGenPopoverOpen(false);
+    }
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (genPopover.classList.contains("hidden")) return;
+    if (!ev.target.closest(".level-tabs-wrap")) {
+      setGenPopoverOpen(false);
+    }
   });
 
   $("btn-pause").addEventListener("click", () => {

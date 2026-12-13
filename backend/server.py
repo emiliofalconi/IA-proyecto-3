@@ -177,6 +177,16 @@ class SimulationController:
                 self.env.load_level(lvl)
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = f"Nivel {lvl} cargado: {self.env.map.name}"
+            elif cmd == "generate_world":
+                raw_seed = data.get("seed")
+                try:
+                    seed_val = int(raw_seed)
+                except (TypeError, ValueError):
+                    toast = "Semilla inválida: ingresa un número entero"
+                else:
+                    self.env.load_procedural(seed_val)
+                    self.obs = self.env.get_observations(record_focused_rays=True)
+                    toast = f"Mapa procedural generado (Semilla: {seed_val})"
             elif cmd == "set_squad":
                 n = int(data.get("count", 12))
                 self.env.set_num_agents(n)
@@ -242,6 +252,7 @@ class SimulationController:
                     str(path),
                     extra={
                         "level_id": self.env.level_id,
+                        "seed": self.env.seed,
                         "episode": self.env.episode,
                         "history": self.history[-200:],
                         "totals": {
@@ -259,8 +270,14 @@ class SimulationController:
                 if path.exists():
                     extra = self.agent.load(str(path))
                     lvl = int(extra.get("level_id", self.env.level_id))
-                    if lvl != self.env.level_id:
-                        self.env.load_level(lvl)
+                    saved_seed = extra.get("seed")
+                    if lvl == 0 and saved_seed is not None:
+                        self.env.load_procedural(int(saved_seed))
+                        lvl_label = f"Semilla #{int(saved_seed)}"
+                    else:
+                        if lvl != self.env.level_id:
+                            self.env.load_level(lvl)
+                        lvl_label = f"Nivel {lvl}"
                     self.env.episode = int(extra.get("episode", self.agent.episodes_trained))
                     if "history" in extra and isinstance(extra["history"], list):
                         self.history = list(extra["history"])
@@ -271,7 +288,7 @@ class SimulationController:
                     self.best_escape_rate = float(totals.get("best_escape_rate", self.best_escape_rate))
                     self.obs = self.env.reset()
                     include_history = True
-                    toast = f"Modelo cargado: {filename} (Nivel {lvl})"
+                    toast = f"Modelo cargado: {filename} ({lvl_label})"
                 else:
                     toast = f"No se encontró el archivo {filename}"
             elif cmd == "train_burst":
@@ -366,6 +383,7 @@ async def health(request: Any) -> JSONResponse:
             "status": "ok",
             "episode": controller.env.episode,
             "level": controller.env.level_id,
+            "seed": controller.env.seed,
             "agent": controller.agent.get_stats(),
             "models": controller.list_models(),
         }
