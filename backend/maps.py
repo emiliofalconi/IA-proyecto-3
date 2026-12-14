@@ -555,6 +555,8 @@ class GeodesicField:
         guards: Optional[List[GuardSpec]] = None,
         cameras: Optional[List[CameraSpec]] = None,
     ):
+        self.target = target
+        self.obstacles = obstacles
         self.cols = GRID_COLS
         self.rows = GRID_ROWS
         self.cell = GRID_CELL
@@ -664,8 +666,8 @@ class GeodesicField:
             default=1.0,
         )
 
-    def query(self, x: float, y: float) -> float:
-        """Bilinearly interpolated geodesic distance in pixels."""
+    def _grid_query(self, x: float, y: float) -> float:
+        """Bilinearly interpolated geodesic distance in pixels without wall-cliff artifacts."""
         gx = x / self.cell - 0.5
         gy = y / self.cell - 0.5
         c0 = max(0, min(self.cols - 1, int(math.floor(gx))))
@@ -675,20 +677,57 @@ class GeodesicField:
         tx = max(0.0, min(1.0, gx - c0))
         ty = max(0.0, min(1.0, gy - r0))
 
-        def sample(r: int, c: int) -> float:
-            v = self.dist[r][c]
-            return v if v < 9000.0 else self.max_finite
+        corners = (
+            (self.dist[r0][c0], (1.0 - tx) * (1.0 - ty)),
+            (self.dist[r0][c1], tx * (1.0 - ty)),
+            (self.dist[r1][c0], (1.0 - tx) * ty),
+            (self.dist[r1][c1], tx * ty),
+        )
+        valid_sum = 0.0
+        weight_sum = 0.0
+        for val, w in corners:
+            if val < 9000.0:
+                valid_sum += val * w
+                weight_sum += w
 
-        d00 = sample(r0, c0)
-        d10 = sample(r0, c1)
-        d01 = sample(r1, c0)
-        d11 = sample(r1, c1)
-        top = d00 * (1.0 - tx) + d10 * tx
-        bot = d01 * (1.0 - tx) + d11 * tx
-        return (top * (1.0 - ty) + bot * ty) * self.cell
+        if weight_sum > 1e-6:
+            return (valid_sum / weight_sum) * self.cell
+        return self.max_finite * self.cell
+
+    def query(self, x: float, y: float) -> float:
+        """Smooth geodesic distance in pixels, exact toward target when in clear line of sight."""
+        grid_d = self._grid_query(x, y)
+        tx, ty = self.target
+        d_euclid = math.hypot(tx - x, ty - y)
+        if d_euclid < 95.0 and has_line_of_sight(x, y, tx, ty, self.obstacles):
+            # Smoothly transition to exact Euclidean distance at the target so
+            # the minimum is at exact target coordinates instead of a grid-cell center.
+            alpha = 1.0 - (d_euclid / 95.0)
+            return alpha * d_euclid + (1.0 - alpha) * grid_d
+        return grid_d
 
     def flow_vector(self, x: float, y: float) -> Tuple[float, float]:
-        """Unit direction vector pointing downhill along the geodesic field."""
+        """Unit direction vector pointing downhill toward the target."""
+        tx, ty = self.target
+        d_euclid = math.hypot(tx - x, ty - y)
+        if d_euclid <= 1e-4:
+            return 0.0, 0.0
+        if d_euclid < 95.0 and has_line_of_sight(x, y, tx, ty, self.obstacles):
+            ex, ey = (tx - x) / d_euclid, (ty - y) / d_euclid
+            if d_euclid <= 65.0:
+                return ex, ey
+            eps = 14.0
+            gx = self._grid_query(x - eps, y) - self._grid_query(x + eps, y)
+            gy = self._grid_query(x, y - eps) - self._grid_query(x, y + eps)
+            gnorm = math.hypot(gx, gy)
+            if gnorm < 1e-5:
+                return ex, ey
+            alpha = 1.0 - ((d_euclid - 65.0) / 30.0)
+            bx = alpha * ex + (1.0 - alpha) * (gx / gnorm)
+            by = alpha * ey + (1.0 - alpha) * (gy / gnorm)
+            bnorm = math.hypot(bx, by)
+            return (bx / bnorm, by / bnorm) if bnorm > 1e-5 else (ex, ey)
+
         eps = 14.0
         dx = self.query(x - eps, y) - self.query(x + eps, y)
         dy = self.query(x, y - eps) - self.query(x, y + eps)
@@ -1002,9 +1041,11 @@ def _generate_guards(
     rng: random.Random,
     target_count: int,
     spawn: Tuple[float, float],
+    diamond: Tuple[float, float],
+    exit_pos: Tuple[float, float],
     obstacles: List[RectObstacle],
 ) -> List[GuardSpec]:
-    """Generate 0..N patrolling guards whose waypoint loops avoid obstacles and spawn camping."""
+    """Generate 0..N patrolling guards whose waypoint loops avoid obstacles and anchor pads."""
     guards: List[GuardSpec] = []
     if target_count <= 0:
         return guards
@@ -1019,8 +1060,12 @@ def _generate_guards(
         if not _point_clear(x0, y0, obstacles, guard_pad):
             continue
 
-        # Keep guards away from spawn so agents aren't caught immediately on tick 0
+        # Keep guards away from spawn, diamond, and extraction pad
         if math.hypot(x0 - spawn[0], y0 - spawn[1]) < 120.0:
+            continue
+        if math.hypot(x0 - exit_pos[0], y0 - exit_pos[1]) < 75.0:
+            continue
+        if math.hypot(x0 - diamond[0], y0 - diamond[1]) < 65.0:
             continue
 
         if any(math.hypot(x0 - g.waypoints[0][0], y0 - g.waypoints[0][1]) < 75.0 for g in guards):
@@ -1051,7 +1096,9 @@ def _generate_guards(
                 valid = False
                 break
             d_spawn, _, _ = dist_point_to_segment(spawn[0], spawn[1], p_a[0], p_a[1], p_b[0], p_b[1])
-            if d_spawn < 105.0:
+            d_exit, _, _ = dist_point_to_segment(exit_pos[0], exit_pos[1], p_a[0], p_a[1], p_b[0], p_b[1])
+            d_dia, _, _ = dist_point_to_segment(diamond[0], diamond[1], p_a[0], p_a[1], p_b[0], p_b[1])
+            if d_spawn < 105.0 or d_exit < 65.0 or d_dia < 55.0:
                 valid = False
                 break
             if not _segment_clear(p_a[0], p_a[1], p_b[0], p_b[1], obstacles, guard_pad):
@@ -1079,6 +1126,7 @@ def _generate_cameras(
     rng: random.Random,
     target_count: int,
     spawn: Tuple[float, float],
+    exit_pos: Tuple[float, float],
     obstacles: List[RectObstacle],
 ) -> List[CameraSpec]:
     """Generate 0..N sweeping wall/pillar-mounted security cameras."""
@@ -1114,9 +1162,12 @@ def _generate_cameras(
             continue
 
         view_range = round(rng.uniform(155.0, 192.0), 1)
-        # Never spawn-camp the entrance
+        # Never spawn-camp the entrance or point-blank lock the extraction pad
         if math.hypot(cx - spawn[0], cy - spawn[1]) < view_range + 22.0:
             if has_line_of_sight(cx, cy, spawn[0], spawn[1], obstacles):
+                continue
+        if math.hypot(cx - exit_pos[0], cy - exit_pos[1]) < 95.0:
+            if has_line_of_sight(cx, cy, exit_pos[0], exit_pos[1], obstacles):
                 continue
 
         cameras.append(
@@ -1152,8 +1203,8 @@ def build_procedural_level(seed: int) -> MuseumMap:
         num_lasers = rng.randint(2, 4)
 
     lasers = _generate_lasers(rng, num_lasers, spawn, diamond, exit_pos, obstacles)
-    guards = _generate_guards(rng, num_guards, spawn, obstacles)
-    cameras = _generate_cameras(rng, num_cameras, spawn, obstacles)
+    guards = _generate_guards(rng, num_guards, spawn, diamond, exit_pos, obstacles)
+    cameras = _generate_cameras(rng, num_cameras, spawn, exit_pos, obstacles)
 
     def _plural(n: int, singular: str, plural: str) -> str:
         return f"{n} {singular if n == 1 else plural}"

@@ -59,7 +59,7 @@ AGENT_RADIUS = 10.5
 AGENT_SPEED = 6.2
 GUARD_RADIUS = 12.0
 DIAMOND_RADIUS = 18.0
-EXIT_RADIUS = 26.0
+EXIT_RADIUS = 30.0
 MAX_STEPS = 420
 
 
@@ -683,13 +683,20 @@ class MuseumHeistEnv:
                 return reward, True
 
         # 3b. Gentle stealth buffer warning before instant elimination
-        near_laser = any(
-            (active or warning) and dist_point_to_segment(a.x, a.y, ls.x1, ls.y1, ls.x2, ls.y2)[0] < 24.0
-            for ls, active, warning, _ in laser_states
+        # (do not penalize stepping onto the extraction pad right at the finish)
+        ed_now = (
+            math.hypot(a.x - self.map.exit_pos[0], a.y - self.map.exit_pos[1])
+            if a.has_diamond
+            else 9999.0
         )
-        near_cone = self._point_in_any_vision_cone(a.x, a.y, pad=22.0)
-        if near_laser or near_cone:
-            reward -= 0.02 if action == 0 else 0.08
+        if not (a.has_diamond and ed_now < AGENT_RADIUS + EXIT_RADIUS + 20.0):
+            near_laser = any(
+                (active or warning) and dist_point_to_segment(a.x, a.y, ls.x1, ls.y1, ls.x2, ls.y2)[0] < 24.0
+                for ls, active, warning, _ in laser_states
+            )
+            near_cone = self._point_in_any_vision_cone(a.x, a.y, pad=22.0)
+            if near_laser or near_cone:
+                reward -= 0.02 if action == 0 else 0.08
 
         # 4. Check Diamond Pickup
         if not a.has_diamond:
@@ -701,10 +708,11 @@ class MuseumHeistEnv:
                 if record_events:
                     self.events.append({"type": "diamond", "x": round(a.x, 1), "y": round(a.y, 1), "agent_id": a.id, "human": a.is_human})
 
-        # 5. Check Extraction Gate (only after stealing diamond)
+        # 5. Check Extraction Gate (only after stealing diamond; check both endpoint & step segment)
         if a.has_diamond:
-            ed = math.hypot(a.x - self.map.exit_pos[0], a.y - self.map.exit_pos[1])
-            if ed < AGENT_RADIUS + EXIT_RADIUS:
+            ex, ey = self.map.exit_pos
+            ed_seg, _, _ = dist_point_to_segment(ex, ey, prev_x, prev_y, a.x, a.y)
+            if ed_seg < AGENT_RADIUS + EXIT_RADIUS:
                 a.extracted = True
                 a.alive = False
                 reward += 55.0
