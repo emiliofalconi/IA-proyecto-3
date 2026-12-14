@@ -43,9 +43,13 @@ class SimulationController:
         self.clients: Set[WebSocket] = set()
 
         self._step_train_acc: int = 0
+        self._pending_updates: int = 0
         self._burst_running: bool = False
         self._burst_target: int = 0
         self._burst_done: int = 0
+        self._burst_was_eval: bool = False
+        self._last_slice_steps: int = 0
+        self._steps_per_sec: float = 0.0
         self._lock = asyncio.Lock()
 
         # Stats summary counters
@@ -81,14 +85,17 @@ class SimulationController:
             if self._step_train_acc >= 3:
                 self._step_train_acc = 0
                 self.agent.train_step(updates=1)
+            if self._pending_updates > 0:
+                self._pending_updates -= 1
+                self.agent.train_step(updates=1)
 
         self.obs = next_obs
 
         if ep_done:
             if not self.agent.eval_mode:
                 self.agent.decay_epsilon()
-                # Extra consolidation updates between waves
-                self.agent.train_step(updates=6)
+                # Spread consolidation updates across subsequent steps to avoid frame spikes
+                self._pending_updates += 6
 
             self.total_diamonds += int(info.get("diamonds", 0))
             self.total_escapes += int(info.get("escapes", 0))
@@ -104,7 +111,9 @@ class SimulationController:
             if len(self.history) > 350:
                 self.history.pop(0)
 
+            step_events = list(self.env.events)
             self.obs = self.env.reset()
+            self.env.events = step_events
             return record
 
         return None
@@ -114,13 +123,17 @@ class SimulationController:
         new_episodes: List[Dict[str, Any]] | None = None,
         include_full_history: bool = False,
         toast: str | None = None,
+        events: List[Dict[str, Any]] | None = None,
     ) -> Dict[str, Any]:
         f_idx = self.env.focused_agent_index()
         telemetry = self.agent.inspect_state(self.obs[f_idx]) if len(self.obs) > f_idx else None
+        render_state = self.env.get_render_state()
+        # env.events still holds the last step's events; only the frame that produced them may send them
+        render_state["events"] = events or []
 
         payload: Dict[str, Any] = {
             "type": "state",
-            "render": self.env.get_render_state(),
+            "render": render_state,
             "agent": self.agent.get_stats(),
             "telemetry": telemetry,
             "control": {
@@ -130,6 +143,7 @@ class SimulationController:
                 "burst_running": self._burst_running,
                 "burst_done": self._burst_done,
                 "burst_target": self._burst_target,
+                "steps_per_sec": 0 if (self.paused and not self._burst_running) else round(self._steps_per_sec),
             },
             "totals": {
                 "diamonds": self.total_diamonds,
@@ -222,6 +236,7 @@ class SimulationController:
                 self.obs = self.env.reset()
             elif cmd == "reset_brain":
                 self.agent.reset_brain()
+                self._pending_updates = 0
                 self.env.episode = 0
                 self.history = []
                 self.total_diamonds = 0
@@ -300,7 +315,11 @@ class SimulationController:
             elif cmd == "train_burst":
                 if not self._burst_running:
                     episodes = max(5, min(200, int(data.get("episodes", 40))))
-                    asyncio.create_task(self._run_burst_training(episodes))
+                    self._burst_running = True
+                    self._burst_target = episodes
+                    self._burst_done = 0
+                    self._burst_was_eval = self.agent.eval_mode
+                    self.agent.eval_mode = False
                     toast = f"Entrenamiento turbo iniciado (+{episodes} episodios)..."
             else:
                 return
@@ -308,72 +327,95 @@ class SimulationController:
         payload = self.build_frame_payload(include_full_history=include_history, toast=toast)
         await self.broadcast(payload)
 
-    async def _run_burst_training(self, episodes: int) -> None:
-        self._burst_running = True
-        self._burst_target = episodes
-        self._burst_done = 0
-        was_eval = self.agent.eval_mode
-        self.agent.eval_mode = False
+    def _run_slice(self) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Advance simulation within a per-frame time and step budget."""
+        fast = self._burst_running or self.speed == "max"
+        step_limit = None if fast else {"1x": 1, "3x": 3, "10x": 10}.get(self.speed, 1)
+        budget = 0.042 if fast else 0.025
+        t_start = time.perf_counter()
 
-        try:
-            batch_eps: List[Dict[str, Any]] = []
-            last_push = time.perf_counter()
+        new_episodes: List[Dict[str, Any]] = []
+        events: List[Dict[str, Any]] = []
+        steps = 0
+        burst_completed = False
 
-            while self._burst_done < episodes:
-                async with self._lock:
-                    # Run up to 60 steps per slice so websocket stays alive
-                    for _ in range(60):
-                        ep_rec = self._run_one_sim_step(record_events=False)
-                        if ep_rec is not None:
-                            self._burst_done += 1
-                            batch_eps.append(ep_rec)
-                            if self._burst_done >= episodes:
-                                break
+        while True:
+            ep_rec = self._run_one_sim_step(record_events=not fast)
+            steps += 1
+            if not fast and self.env.events:
+                events.extend(self.env.events)
 
-                now = time.perf_counter()
-                if batch_eps and (now - last_push > 0.16 or self._burst_done >= episodes):
-                    # Refresh focused rays for visual preview
-                    self.obs = self.env.get_observations(record_focused_rays=True)
-                    payload = self.build_frame_payload(new_episodes=batch_eps)
-                    batch_eps = []
-                    last_push = now
-                    await self.broadcast(payload)
+            if ep_rec is not None:
+                new_episodes.append(ep_rec)
+                if self._burst_running:
+                    self._burst_done += 1
+                    if self._burst_done >= self._burst_target:
+                        burst_completed = True
+                        break
 
-                await asyncio.sleep(0.002)
-        finally:
+            if step_limit is not None and steps >= step_limit:
+                break
+            if time.perf_counter() - t_start >= budget:
+                break
+
+        self._last_slice_steps = steps
+
+        if burst_completed:
             self._burst_running = False
-            self.agent.eval_mode = was_eval
-            self.obs = self.env.reset()
+            self.agent.eval_mode = self._burst_was_eval
+            self.env.reset()
             self.obs = self.env.get_observations(record_focused_rays=True)
-            await self.broadcast(
-                self.build_frame_payload(
-                    toast=f"Entrenamiento turbo completado (+{self._burst_done} episodios)"
-                )
-            )
+        elif fast:
+            self.obs = self.env.get_observations(record_focused_rays=True)
+
+        return new_episodes, events
 
     async def simulation_loop(self) -> None:
         """Continuous real-time simulation loop streaming frames to connected browsers."""
+        next_frame = time.perf_counter()
+        last_tick = next_frame
         while True:
-            t0 = time.perf_counter()
-            if self.clients and not self.paused and not self._burst_running:
-                steps_per_frame = {"1x": 1, "3x": 3, "10x": 10, "max": 32}.get(self.speed, 1)
-                new_eps: List[Dict[str, Any]] = []
+            now = time.perf_counter()
+            dt_real = max(1e-4, now - last_tick)
+            last_tick = now
 
+            fast = self._burst_running or self.speed == "max"
+            dt = 1.0 / 20.0 if fast else 1.0 / 30.0
+
+            if self._burst_running or (self.clients and not self.paused):
+                was_burst = self._burst_running
                 async with self._lock:
-                    for s_i in range(steps_per_frame):
-                        is_last = s_i == steps_per_frame - 1
-                        ep_rec = self._run_one_sim_step(record_events=(steps_per_frame <= 3 or is_last))
-                        if ep_rec is not None:
-                            new_eps.append(ep_rec)
-                    if steps_per_frame > 3:
-                        self.obs = self.env.get_observations(record_focused_rays=True)
-                    payload = self.build_frame_payload(new_episodes=new_eps if new_eps else None)
+                    new_eps, events = self._run_slice()
+                    inst_sps = self._last_slice_steps / dt_real
+                    if self._steps_per_sec == 0.0:
+                        self._steps_per_sec = inst_sps
+                    else:
+                        self._steps_per_sec = 0.8 * self._steps_per_sec + 0.2 * inst_sps
+                    toast = (
+                        f"Entrenamiento turbo completado (+{self._burst_done} episodios)"
+                        if (was_burst and not self._burst_running)
+                        else None
+                    )
+                    payload = self.build_frame_payload(
+                        new_episodes=new_eps if new_eps else None,
+                        toast=toast,
+                        events=events,
+                    )
 
                 await self.broadcast(payload)
+            else:
+                self._steps_per_sec = 0.0
 
-            elapsed = time.perf_counter() - t0
-            target_dt = 1.0 / 30.0 if self.speed != "max" else 1.0 / 20.0
-            await asyncio.sleep(max(0.004, target_dt - elapsed))
+            next_frame += dt
+            after = time.perf_counter()
+            if after - next_frame > dt:
+                next_frame = after
+            remaining = next_frame - after
+            if remaining > 0:
+                # asyncio.sleep on Windows has 15.6 ms granularity; time.sleep is high-resolution since Python 3.11
+                await asyncio.to_thread(time.sleep, remaining)
+            else:
+                await asyncio.sleep(0)
 
 
 controller = SimulationController()

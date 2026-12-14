@@ -616,7 +616,7 @@ class MuseumHeistEnv:
         bumped, prev_x, prev_y = self._move_agent(a, action)
 
         # Record visual breadcrumb trail
-        if record_events and (self.step_count % 3 == 0):
+        if self.step_count % 3 == 0:
             a.trail.append([round(a.x, 1), round(a.y, 1)])
             if len(a.trail) > 34:
                 a.trail.pop(0)
