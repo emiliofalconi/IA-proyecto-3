@@ -82,7 +82,7 @@ Cada agente recibe un vector Markoviano normalizado de **32 características**:
 ---
 
 ## Funciones Extra para la Exposición
-- **Velocidades `1x`, `3x`, `10x`, `MAX`** y botón **⚡ Entrenar +40 Ep.** con barra de progreso en vivo.
+- **Velocidades `1x`, `3x`, `10x`, `MAX`** y botón **Entrenar 40 rondas** con progreso en vivo.
 - **Cerebro PyTorch en vivo:** brújula radial de los 9 valores $Q(s,a)$, valor de estado $V(s)$ y activaciones de la red neuronal en tiempo real.
 - **Editor en vivo (Modo Profesor):** agrega pilares (que bloquean conos de visión y recalculan el mapa geodésico al instante), barreras láser o cámaras en plena demostración.
 - **Modo Humano vs IA:** juega con `WASD` o flechas contra tu propia IA entrenada.

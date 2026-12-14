@@ -3,6 +3,8 @@
  * 1. Dual Learning Curve (Mean Episode Reward, Moving Average, Escape Rate %)
  * 2. Live Q-Value 9-Action Stealth Compass
  * 3. Live PyTorch Double Dueling Neural Network Activation Visualizer
+ *
+ * All charts render at CSS size * min(devicePixelRatio, 2) and adapt to resizes.
  */
 
 const COMPASS_LABELS = ["WAIT", "N", "NE", "E", "SE", "S", "SW", "W", "NW"];
@@ -18,24 +20,43 @@ const COMPASS_ANGLES = [
   (-3 * Math.PI) / 4,
 ];
 
-function drawLearningChart(canvas, history) {
+const FONT_COND = "'Barlow Condensed', 'Barlow', system-ui, sans-serif";
+const FONT_UI = "'Barlow', system-ui, sans-serif";
+
+function syncCanvasSize(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || 300));
+  const cssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || 140));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
   const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, W: cssW, H: cssH };
+}
+
+function drawLearningChart(canvas, history) {
+  const { ctx, W, H } = syncCanvasSize(canvas);
   ctx.clearRect(0, 0, W, H);
 
-  const padL = 38;
-  const padR = 32;
+  const padL = 36;
+  const padR = 36;
   const padT = 14;
   const padB = 22;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const plotW = Math.max(10, W - padL - padR);
+  const plotH = Math.max(10, H - padT - padB);
 
-  // Grid lines
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
+  // Horizontal grid lines
+  ctx.strokeStyle = "#1c2536";
   ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
-    const y = padT + (plotH * i) / 4;
+    const y = Math.round(padT + (plotH * i) / 4) + 0.5;
     ctx.beginPath();
     ctx.moveTo(padL, y);
     ctx.lineTo(W - padR, y);
@@ -43,10 +64,11 @@ function drawLearningChart(canvas, history) {
   }
 
   if (!history || history.length < 2) {
-    ctx.fillStyle = "#64748b";
-    ctx.font = "12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#8b9bb4";
+    ctx.font = `500 12px ${FONT_UI}`;
     ctx.textAlign = "center";
-    ctx.fillText("Esperando episodios completados...", W / 2, H / 2 + 4);
+    ctx.textBaseline = "middle";
+    ctx.fillText("Esperando episodios completados...", W / 2, H / 2);
     return;
   }
 
@@ -71,7 +93,7 @@ function drawLearningChart(canvas, history) {
   // Zero reward baseline
   if (minR < 0 && maxR > 0) {
     const y0 = yR(0);
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.strokeStyle = "#324058";
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(padL, y0);
@@ -80,13 +102,13 @@ function drawLearningChart(canvas, history) {
     ctx.setLineDash([]);
   }
 
-  // Escape rate % area + line (emerald)
+  // Escape rate % subtle area + line (emerald)
   ctx.beginPath();
   ctx.moveTo(xAt(0), padT + plotH);
   for (let i = 0; i < escapes.length; i++) ctx.lineTo(xAt(i), yPct(escapes[i]));
   ctx.lineTo(xAt(escapes.length - 1), padT + plotH);
   ctx.closePath();
-  ctx.fillStyle = "rgba(16, 185, 129, 0.12)";
+  ctx.fillStyle = "rgba(16, 185, 129, 0.11)";
   ctx.fill();
 
   ctx.beginPath();
@@ -96,7 +118,7 @@ function drawLearningChart(canvas, history) {
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
-  ctx.strokeStyle = "rgba(16, 185, 129, 0.85)";
+  ctx.strokeStyle = "#10b981";
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
@@ -108,8 +130,8 @@ function drawLearningChart(canvas, history) {
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
-  ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-  ctx.lineWidth = 1.3;
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+  ctx.lineWidth = 1.25;
   ctx.stroke();
 
   // Moving average reward (gold)
@@ -121,47 +143,48 @@ function drawLearningChart(canvas, history) {
     else ctx.lineTo(x, y);
   }
   ctx.strokeStyle = "#f5c84b";
-  ctx.lineWidth = 2.3;
+  ctx.lineWidth = 2.2;
   ctx.stroke();
 
   // Y-axis labels (Left = Reward, Right = Escape %)
-  ctx.font = "9.5px 'JetBrains Mono', monospace";
-  ctx.fillStyle = "#94a3b8";
+  ctx.font = `600 11px ${FONT_COND}`;
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#8b9bb4";
   ctx.textAlign = "right";
-  ctx.fillText(Math.round(maxR).toString(), padL - 5, padT + 7);
-  ctx.fillText(Math.round(minR).toString(), padL - 5, padT + plotH);
+  ctx.fillText(Math.round(maxR).toString(), padL - 6, padT + 4);
+  ctx.fillText(Math.round(minR).toString(), padL - 6, padT + plotH - 2);
 
-  ctx.fillStyle = "#34d399";
+  ctx.fillStyle = "#10b981";
   ctx.textAlign = "left";
-  ctx.fillText("100%", W - padR + 3, padT + 7);
-  ctx.fillText("0%", W - padR + 3, padT + plotH);
+  ctx.fillText("100%", W - padR + 5, padT + 4);
+  ctx.fillText("0%", W - padR + 5, padT + plotH - 2);
 
   // X-axis episode labels
-  ctx.fillStyle = "#64748b";
+  ctx.fillStyle = "#8b9bb4";
+  ctx.textBaseline = "bottom";
   ctx.textAlign = "left";
-  ctx.fillText(`Ep ${history[0].episode}`, padL, H - 6);
+  ctx.fillText(`Ronda ${history[0].episode}`, padL, H - 3);
   ctx.textAlign = "right";
-  ctx.fillText(`Ep ${history[history.length - 1].episode}`, W - padR, H - 6);
+  ctx.fillText(`Ronda ${history[history.length - 1].episode}`, W - padR, H - 3);
 }
 
 function drawQCompass(canvas, telemetry) {
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
+  const { ctx, W, H } = syncCanvasSize(canvas);
   const cx = W / 2;
   const cy = H / 2;
+  const maxR = Math.max(24, Math.min(W, H) * 0.38);
   ctx.clearRect(0, 0, W, H);
 
   // Concentric radar rings
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+  ctx.strokeStyle = "#1e293b";
   ctx.lineWidth = 1;
-  for (const r of [24, 46, 66]) {
+  for (const frac of [0.38, 0.7, 1.0]) {
     ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.arc(cx, cy, maxR * frac, 0, Math.PI * 2);
     ctx.stroke();
   }
 
-  if (!telemetry || !telemetry.q_values) return;
+  if (!telemetry || !telemetry.q_values || telemetry.q_values.length < 9) return;
   const q = telemetry.q_values;
   const best = telemetry.best_action;
   const minQ = Math.min(...q);
@@ -170,9 +193,9 @@ function drawQCompass(canvas, telemetry) {
 
   // 8 directional petals
   for (let i = 1; i <= 8; i++) {
-    const norm = (q[i] - minQ) / span; // [0, 1]
+    const norm = Math.max(0, Math.min(1, (q[i] - minQ) / span));
     const ang = COMPASS_ANGLES[i];
-    const len = 22 + norm * 42;
+    const len = maxR * (0.34 + norm * 0.64);
     const isBest = i === best;
 
     ctx.save();
@@ -181,18 +204,19 @@ function drawQCompass(canvas, telemetry) {
     ctx.arc(cx, cy, len, ang - Math.PI / 9.5, ang + Math.PI / 9.5);
     ctx.closePath();
     ctx.fillStyle = isBest
-      ? "rgba(245, 200, 75, 0.58)"
-      : `rgba(56, 189, 248, ${0.14 + norm * 0.36})`;
+      ? "rgba(245, 200, 75, 0.52)"
+      : `rgba(56, 189, 248, ${0.14 + norm * 0.34})`;
     ctx.fill();
     ctx.strokeStyle = isBest ? "#f5c84b" : "rgba(56, 189, 248, 0.5)";
-    ctx.lineWidth = isBest ? 2 : 1;
+    ctx.lineWidth = isBest ? 1.8 : 1;
     ctx.stroke();
 
-    // Direction label
-    const lx = cx + Math.cos(ang) * 70;
-    const ly = cy + Math.sin(ang) * 70;
-    ctx.fillStyle = isBest ? "#f5c84b" : "#94a3b8";
-    ctx.font = isBest ? "700 9.5px 'JetBrains Mono', monospace" : "600 8.5px 'JetBrains Mono', monospace";
+    // Direction label outside outer ring
+    const labelDist = maxR + 10;
+    const lx = cx + Math.cos(ang) * labelDist;
+    const ly = cy + Math.sin(ang) * labelDist;
+    ctx.fillStyle = isBest ? "#f5c84b" : "#8b9bb4";
+    ctx.font = isBest ? `700 10.5px ${FONT_COND}` : `600 10px ${FONT_COND}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(COMPASS_LABELS[i], lx, ly);
@@ -200,18 +224,19 @@ function drawQCompass(canvas, telemetry) {
   }
 
   // Center WAIT node (action 0)
-  const waitNorm = (q[0] - minQ) / span;
+  const waitNorm = Math.max(0, Math.min(1, (q[0] - minQ) / span));
   const waitBest = best === 0;
+  const waitR = Math.max(13, maxR * 0.31);
   ctx.save();
   ctx.beginPath();
-  ctx.arc(cx, cy, 17, 0, Math.PI * 2);
-  ctx.fillStyle = waitBest ? "#10b981" : `rgba(15, 23, 42, ${0.85 + waitNorm * 0.15})`;
+  ctx.arc(cx, cy, waitR, 0, Math.PI * 2);
+  ctx.fillStyle = waitBest ? "#10b981" : `rgba(14, 19, 27, ${0.86 + waitNorm * 0.14})`;
   ctx.fill();
-  ctx.strokeStyle = waitBest ? "#6ee7b7" : "rgba(148, 163, 184, 0.5)";
-  ctx.lineWidth = waitBest ? 2.2 : 1.2;
+  ctx.strokeStyle = waitBest ? "#34d399" : "#324058";
+  ctx.lineWidth = waitBest ? 2 : 1.2;
   ctx.stroke();
-  ctx.fillStyle = waitBest ? "#041a12" : "#cbd5e1";
-  ctx.font = "700 8px 'JetBrains Mono', monospace";
+  ctx.fillStyle = waitBest ? "#08140f" : "#b0bdd1";
+  ctx.font = `700 9.5px ${FONT_COND}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText("WAIT", cx, cy);
@@ -219,20 +244,19 @@ function drawQCompass(canvas, telemetry) {
 }
 
 function drawNeuralNet(canvas, telemetry) {
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
+  const { ctx, W, H } = syncCanvasSize(canvas);
   ctx.clearRect(0, 0, W, H);
 
-  if (!telemetry || !telemetry.layers || !telemetry.q_values) return;
+  if (!telemetry || !telemetry.layers || !telemetry.q_values || telemetry.q_values.length < 9) return;
 
   const q = telemetry.q_values;
   const minQ = Math.min(...q);
   const maxQ = Math.max(...q);
   const span = Math.max(0.25, maxQ - minQ);
-  const qNorm = q.map((v) => (v - minQ) / span);
+  const qNorm = q.map((v) => Math.max(0, Math.min(1, (v - minQ) / span)));
 
   const normArr = (arr) => {
+    if (!arr || !arr.length) return [];
     const mx = Math.max(0.15, ...arr);
     return arr.map((v) => Math.min(1, Math.max(0, v / mx)));
   };
@@ -243,20 +267,30 @@ function drawNeuralNet(canvas, telemetry) {
     normArr(telemetry.layers.h2 || []),
     qNorm,
   ];
-  const xs = [24, 82, 140, 198];
 
+  // Relative X positions across canvas width, leaving room on the right for best action label
+  const padL = Math.max(12, Math.round(W * 0.08));
+  const padR = Math.max(36, Math.round(W * 0.19));
+  const spanX = Math.max(32, W - padL - padR);
+  const xs = [
+    padL,
+    padL + spanX * 0.33,
+    padL + spanX * 0.67,
+    padL + spanX,
+  ];
+
+  const marginY = Math.max(10, Math.round(H * 0.1));
   const pos = layers.map((vals, li) => {
     const count = vals.length;
-    const marginY = 16;
     const step = count > 1 ? (H - marginY * 2) / (count - 1) : 0;
     return vals.map((v, ni) => ({
       x: xs[li],
-      y: marginY + ni * step,
+      y: count > 1 ? marginY + ni * step : H / 2,
       v,
     }));
   });
 
-  // Draw sparse active connections for aesthetic clarity
+  // Draw sparse active connections
   for (let li = 0; li < pos.length - 1; li++) {
     const cur = pos[li];
     const nxt = pos[li + 1];
@@ -264,13 +298,13 @@ function drawNeuralNet(canvas, telemetry) {
       for (let j = 0; j < nxt.length; j++) {
         const strength = cur[i].v * nxt[j].v;
         if (strength < 0.14) continue;
-        ctx.strokeStyle =
-          li === 2 && j === telemetry.best_action
-            ? `rgba(245, 200, 75, ${0.22 + strength * 0.65})`
-            : li === 1
-              ? `rgba(129, 140, 248, ${0.08 + strength * 0.34})`
-              : `rgba(56, 189, 248, ${0.07 + strength * 0.34})`;
-        ctx.lineWidth = li === 2 && j === telemetry.best_action ? 1.4 : 0.85;
+        const isBestOut = li === 2 && j === telemetry.best_action;
+        ctx.strokeStyle = isBestOut
+          ? `rgba(245, 200, 75, ${0.24 + strength * 0.62})`
+          : li === 1
+            ? `rgba(192, 132, 252, ${0.08 + strength * 0.34})`
+            : `rgba(56, 189, 248, ${0.08 + strength * 0.34})`;
+        ctx.lineWidth = isBestOut ? 1.4 : 0.85;
         ctx.beginPath();
         ctx.moveTo(cur[i].x, cur[i].y);
         ctx.lineTo(nxt[j].x, nxt[j].y);
@@ -280,29 +314,31 @@ function drawNeuralNet(canvas, telemetry) {
   }
 
   // Draw nodes
+  const baseR = Math.max(2.6, Math.min(3.8, H / 34));
+  const bestR = baseR + 1.3;
   for (let li = 0; li < pos.length; li++) {
     for (let i = 0; i < pos[li].length; i++) {
       const n = pos[li][i];
       const isOutBest = li === 3 && i === telemetry.best_action;
       ctx.beginPath();
-      ctx.arc(n.x, n.y, isOutBest ? 5.2 : 3.8, 0, Math.PI * 2);
+      ctx.arc(n.x, n.y, isOutBest ? bestR : baseR, 0, Math.PI * 2);
       ctx.fillStyle = isOutBest
         ? "#f5c84b"
         : li === 0
-          ? `rgba(56, 189, 248, ${0.25 + n.v * 0.75})`
-          : `rgba(129, 140, 248, ${0.22 + n.v * 0.78})`;
+          ? `rgba(56, 189, 248, ${0.28 + n.v * 0.72})`
+          : `rgba(192, 132, 252, ${0.24 + n.v * 0.76})`;
       ctx.fill();
-      ctx.strokeStyle = isOutBest ? "#fff" : "rgba(255,255,255,0.22)";
+      ctx.strokeStyle = isOutBest ? "#e6ecf5" : "rgba(230, 236, 245, 0.22)";
       ctx.lineWidth = 1;
       ctx.stroke();
     }
   }
 
-  //Tiny labels for output layer best action
+  // Output layer best action label
   const bestNode = pos[3][telemetry.best_action];
   if (bestNode) {
     ctx.fillStyle = "#f5c84b";
-    ctx.font = "700 8.5px 'JetBrains Mono', monospace";
+    ctx.font = `700 10.5px ${FONT_COND}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(COMPASS_LABELS[telemetry.best_action], bestNode.x + 8, bestNode.y);

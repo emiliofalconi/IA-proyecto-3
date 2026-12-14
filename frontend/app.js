@@ -1,9 +1,7 @@
 /**
- * Main controller for HEIST RL — Escape del Museo Láser.
- * Manages WebSocket connection to Python PyTorch DQN backend,
- * real-time Tactical Narrator ("¿Qué está pasando?"),
- * chronological Event & Round History Feed ("¿Qué pasó?"),
- * Human vs AI keyboard controls, and Live Map Editor.
+ * Main controller for Heist RL — Escape del Museo Láser.
+ * Single rAF loop drives renderer.frame(nowMs), eased brain visualizations,
+ * and throttled (~8 Hz) diffed DOM telemetry updates.
  */
 
 (() => {
@@ -17,14 +15,195 @@
   const compassCanvas = $("compass-canvas");
   const netCanvas = $("net-canvas");
 
+  // Cached element references
+  const elConnDot = $("conn-dot");
+  const elConnLabel = $("conn-label");
+  const elModelArch = $("model-arch");
+  const elLevelTitle = $("level-title");
+  const elLevelSubtitle = $("level-subtitle");
+  const elInputSeed = $("input-seed");
+
+  const elPhase = $("narrator-phase");
+  const elHeadline = $("narrator-headline");
+  const elDetail = $("narrator-detail");
+
+  const elHudAlive = $("hud-alive");
+  const elHudDiamonds = $("hud-diamonds");
+  const elHudEscapes = $("hud-escapes");
+  const elHudStep = $("hud-step");
+
+  const elBtnPause = $("btn-pause");
+  const elIconPause = $("icon-pause");
+  const elIconPlay = $("icon-play");
+  const elBtnBurst = $("btn-burst");
+  const elBurstFill = $("burst-bar-fill");
+  const elBurstLabel = $("burst-label");
+  const elBtnQuickLoad = $("btn-quick-load");
+  const elBtnEval = $("btn-eval");
+  const elBtnHuman = $("btn-human");
+  const elHumanBanner = $("human-banner");
+  const elEditorBanner = $("editor-banner");
+  const elToast = $("toast");
+
+  const elTogLidar = $("tog-lidar");
+  const elTogCones = $("tog-cones");
+  const elTogTrails = $("tog-trails");
+  const elTogSound = $("tog-sound");
+  const elIconSoundOff = $("icon-sound-off");
+  const elIconSoundOn = $("icon-sound-on");
+  const elSoundLabel = $("sound-label");
+
+  const elKpiEpisode = $("kpi-episode");
+  const elKpiTrainSteps = $("kpi-train-steps");
+  const elKpiBestEscape = $("kpi-best-escape");
+  const elKpiTotalEscapes = $("kpi-total-escapes");
+  const elKpiEpsilon = $("kpi-epsilon");
+  const elEpsBar = $("eps-bar");
+  const elKpiLoss = $("kpi-loss");
+  const elKpiBuffer = $("kpi-buffer");
+  const elKpiSps = $("kpi-sps");
+
+  const elHudVval = $("hud-vval");
+  const elHudAction = $("hud-action");
+
+  const elLrTitle = $("lr-title");
+  const elLrBody = $("lr-body");
+  const elTimelineFeed = $("timeline-feed");
+
+  const elSelModels = $("sel-models");
+  const elInputModelName = $("input-model-name");
+  const elGenPopover = $("gen-world-popover");
+  const elGenBtn = $("btn-gen-world");
+  const elGuideModal = $("guide-modal");
+
+  const levelBtns = Array.from(document.querySelectorAll(".lvl-btn"));
+  const speedBtns = Array.from(document.querySelectorAll(".spd-btn"));
+  const editorBtns = Array.from(document.querySelectorAll(".ed-btn"));
+  const deckTabs = Array.from(document.querySelectorAll(".deck-tab"));
+
+  // Reduced motion preference
+  const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let prefersReducedMotion = reducedMotionQuery.matches;
+  reducedMotionQuery.addEventListener("change", (ev) => {
+    prefersReducedMotion = ev.matches;
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Minimal-write DOM helpers
+  // ───────────────────────────────────────────────────────────────────────────
+
+  const textCache = new WeakMap();
+  const classCache = new WeakMap();
+  const scaleCache = new WeakMap();
+  const boolCache = new WeakMap();
+
+  function setText(el, val) {
+    const str = String(val);
+    if (textCache.get(el) === str) return;
+    textCache.set(el, str);
+    el.textContent = str;
+  }
+
+  function setClass(el, cls) {
+    if (classCache.get(el) === cls) return;
+    classCache.set(el, cls);
+    el.className = cls;
+  }
+
+  function setHidden(el, hidden) {
+    const key = "hidden";
+    let map = boolCache.get(el);
+    if (!map) {
+      map = {};
+      boolCache.set(el, map);
+    }
+    if (map[key] === hidden) return;
+    map[key] = hidden;
+    el.classList.toggle("hidden", hidden);
+  }
+
+  function setPressed(el, active) {
+    const key = "pressed";
+    let map = boolCache.get(el);
+    if (!map) {
+      map = {};
+      boolCache.set(el, map);
+    }
+    if (map[key] === active) return;
+    map[key] = active;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  function setTabSelected(el, selected) {
+    const key = "selected";
+    let map = boolCache.get(el);
+    if (!map) {
+      map = {};
+      boolCache.set(el, map);
+    }
+    if (map[key] === selected) return;
+    map[key] = selected;
+    el.classList.toggle("active", selected);
+    if (el.getAttribute("role") === "tab") {
+      el.setAttribute("aria-selected", selected ? "true" : "false");
+    }
+  }
+
+  function setScaleX(el, fraction) {
+    const clamped = Math.max(0, Math.min(1, fraction));
+    const rounded = Math.round(clamped * 1000) / 1000;
+    if (scaleCache.get(el) === rounded) return;
+    scaleCache.set(el, rounded);
+    el.style.transform = `scaleX(${rounded})`;
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Application State
+  // ───────────────────────────────────────────────────────────────────────────
+
   let ws = null;
   let reconnectTimer = null;
+  let toastTimer = null;
+
   let history = [];
   let latestState = null;
   let lastModelsJson = "";
-  let toastTimer = null;
-  let timelineItems = [];
-  let lastNarratorFrame = 0;
+
+  // Dirty flags for rAF coalescing
+  let panelDirty = false;
+  let forcePanelNow = false;
+  let chartDirty = true;
+  let lastPanelUpdate = 0;
+  const PANEL_INTERVAL_MS = 125; // ~8 Hz max DOM updates
+
+  // Pending log & summary updates (coalesced per panel update)
+  const MAX_LOG_ITEMS = 42;
+  let pendingLogEntries = [];
+  let pendingRoundSummary = null;
+  let pendingPrevEpisode = null;
+
+  // Optimistic local overrides for crisp immediate click feedback
+  const optimistic = {
+    paused: null,
+    pausedUntil: 0,
+    speed: null,
+    speedUntil: 0,
+    evalMode: null,
+    evalUntil: 0,
+    human: null,
+    humanUntil: 0,
+    burstPending: false,
+    burstUntil: 0,
+  };
+
+  // Eased brain telemetry state
+  const BRAIN_INTERVAL_MS = 33; // max 30 fps
+  const BRAIN_TAU_MS = 120;
+  let lastBrainDraw = 0;
+  let brainForceDraw = true;
+  let targetTelemetry = null;
+  let displayTelemetry = null;
 
   // Human keyboard state
   const keysDown = new Set();
@@ -35,15 +214,22 @@
   let editorTool = "none";
 
   const ACTION_SPANISH = {
-    0: "ESPERAR en sigilo",
-    1: "avanzar al Norte (↑)",
-    2: "avanzar al Noreste (↗)",
-    3: "avanzar al Este (→)",
-    4: "avanzar al Sureste (↘)",
-    5: "avanzar al Sur (↓)",
-    6: "avanzar al Suroeste (↙)",
-    7: "avanzar al Oeste (←)",
-    8: "avanzar al Noroeste (↖)",
+    0: "esperar en sigilo",
+    1: "avanzar al norte",
+    2: "avanzar al noreste",
+    3: "avanzar al este",
+    4: "avanzar al sureste",
+    5: "avanzar al sur",
+    6: "avanzar al suroeste",
+    7: "avanzar al oeste",
+    8: "avanzar al noroeste",
+  };
+
+  const EDITOR_HINTS = {
+    pillar: "Editor: haz clic en el plano para colocar un pilar (bloquea conos y recalcula rutas).",
+    laser: "Editor: haz clic y arrastra para instalar una barrera láser temporizada.",
+    camera: "Editor: haz clic para instalar una cámara de vigilancia rotativa.",
+    erase: "Editor: haz clic sobre un pilar, láser o cámara para eliminarlo.",
   };
 
   function send(obj) {
@@ -53,163 +239,482 @@
   }
 
   function showToast(msg) {
-    const el = $("toast");
-    el.textContent = msg;
-    el.classList.remove("hidden");
+    setText(elToast, msg);
+    setHidden(elToast, false);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3000);
+    toastTimer = setTimeout(() => setHidden(elToast, true), 3000);
   }
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Live Tactical Narrator & Chronological Timeline ("Qué pasa y qué pasó")
+  // Timeline & Round Summary (Node-based, coalesced per panel update)
   // ───────────────────────────────────────────────────────────────────────────
 
-  function pushTimeline(kind, tag, htmlText) {
-    timelineItems.unshift({ kind, tag, htmlText });
-    if (timelineItems.length > 42) timelineItems.pop();
-    renderTimeline();
-  }
-
-  function renderTimeline() {
-    const feed = $("timeline-feed");
-    if (!timelineItems.length) {
-      feed.innerHTML = `<div class="tl-empty">Esperando los primeros eventos del museo...</div>`;
-      return;
+  function queueLog(kind, tag, parts) {
+    pendingLogEntries.push({ kind, tag, parts });
+    if (pendingLogEntries.length > MAX_LOG_ITEMS * 2) {
+      pendingLogEntries.splice(0, pendingLogEntries.length - MAX_LOG_ITEMS);
     }
-    feed.innerHTML = timelineItems
-      .map(
-        (it) =>
-          `<div class="tl-item ${it.kind}"><span class="tl-time">${it.tag}</span><span>${it.htmlText}</span></div>`
-      )
-      .join("");
   }
 
-  function ingestTimelineEvents(events, episode, step) {
+  function queueTimelineEvents(events, episode, step) {
     if (!events || !events.length) return;
-    const tag = `Ep.${episode + 1}·#${step}`;
+    const tag = `R${episode + 1}·#${step}`;
     for (const ev of events) {
-      const who = ev.human ? "<strong>TÚ</strong>" : `Agente #${ev.agent_id}`;
+      const who = ev.human ? "Tú" : `Agente #${ev.agent_id}`;
       if (ev.type === "elim") {
-        const causeTxt =
+        const cause =
           ev.cause === "laser"
-            ? "⚡ eliminado por <b>barrera láser</b> (-20)"
+            ? "eliminado por barrera láser (-20)"
             : ev.cause === "guard"
-              ? "👁 detectado por un <b>guardia</b> (-20)"
-              : "📹 detectado por una <b>cámara</b> (-20)";
-        pushTimeline("elim", tag, `${who} ${causeTxt}`);
+              ? "detectado por un guardia (-20)"
+              : "detectado por una cámara (-20)";
+        queueLog("elim", tag, [{ bold: who }, { text: ` ${cause}` }]);
       } else if (ev.type === "diamond") {
-        pushTimeline("diamond", tag, `◆ ¡${who} <b>robó el Diamante</b>! (+28) — Ahora huye a Extracción`);
+        queueLog("diamond", tag, [
+          { bold: who },
+          { text: " robó el diamante (+28) y huye a extracción" },
+        ]);
       } else if (ev.type === "escape") {
-        pushTimeline("escape", tag, `🏆 ¡${who} completó un <b>ESCAPE LIMPIO</b>! (+55)`);
+        queueLog("escape", tag, [
+          { bold: who },
+          { text: " completó un escape limpio (+55)" },
+        ]);
       }
     }
   }
 
-  function updateRoundSummary(epRec) {
-    if (!epRec) return;
-    const prev = history.length >= 2 ? history[history.length - 2] : null;
-    const deltaR = prev ? epRec.mean_reward - prev.mean_reward : 0;
-    const trend =
-      !prev
-        ? ""
-        : deltaR >= 1.5
-          ? ` <span style="color:#34d399">(▲ +${deltaR.toFixed(1)} mejor que la anterior)</span>`
-          : deltaR <= -1.5
-            ? ` <span style="color:#fda4af">(▼ ${deltaR.toFixed(1)})</span>`
-            : ` <span style="color:#94a3b8">(estable)</span>`;
+  function createTimelineRow(entry) {
+    const row = document.createElement("div");
+    row.className = `tl-item ${entry.kind}`;
 
+    const time = document.createElement("span");
+    time.className = "tl-time";
+    time.textContent = entry.tag;
+
+    const msg = document.createElement("span");
+    msg.className = "tl-msg";
+    for (const part of entry.parts) {
+      if (part.bold !== undefined) {
+        const strong = document.createElement("strong");
+        strong.textContent = part.bold;
+        msg.appendChild(strong);
+      } else if (part.text !== undefined) {
+        msg.appendChild(document.createTextNode(part.text));
+      }
+    }
+
+    row.appendChild(time);
+    row.appendChild(msg);
+    return row;
+  }
+
+  function flushPendingLogs() {
+    if (!pendingLogEntries.length) return;
+
+    const emptyEl = elTimelineFeed.querySelector(".tl-empty");
+    if (emptyEl) emptyEl.remove();
+
+    // Insert newest entries at the top in chronological order so the newest ends up first
+    for (let i = 0; i < pendingLogEntries.length; i++) {
+      const node = createTimelineRow(pendingLogEntries[i]);
+      elTimelineFeed.insertBefore(node, elTimelineFeed.firstChild);
+    }
+    pendingLogEntries.length = 0;
+
+    while (elTimelineFeed.children.length > MAX_LOG_ITEMS) {
+      elTimelineFeed.lastElementChild.remove();
+    }
+  }
+
+  function flushRoundSummary() {
+    if (!pendingRoundSummary) return;
+    const epRec = pendingRoundSummary;
+    const prev = pendingPrevEpisode;
+    pendingRoundSummary = null;
+    pendingPrevEpisode = null;
+
+    setText(elLrTitle, `Resumen de la ronda #${epRec.episode}`);
+
+    const deltaR = prev ? epRec.mean_reward - prev.mean_reward : 0;
     let verdict = "El escuadrón sigue mapeando peligros y ajustando pesos DQN.";
     if (epRec.escapes > 0) {
-      verdict = `¡Éxito táctico! ${epRec.escapes} agente(s) completaron el robo y escaparon (${epRec.escape_rate}%).`;
+      verdict = `${epRec.escapes} agente(s) completaron el robo y escaparon (${epRec.escape_rate}%).`;
     } else if (epRec.diamonds > 0) {
-      verdict = `Buen avance: ${epRec.diamonds} agente(s) robaron el Diamante, ahora aprenden la ruta de regreso.`;
+      verdict = `${epRec.diamonds} agente(s) robaron el diamante y aprenden la ruta de regreso.`;
     } else if (epRec.mean_reward > 15) {
       verdict = "Ya superan la primera barrera láser y evitan parte del patio central.";
     }
 
-    $("last-round-summary").innerHTML = `
-      <div class="lr-title">📊 Qué pasó en la Ronda #${epRec.episode}</div>
-      <div class="lr-body">
-        Recompensa media: <strong>${epRec.mean_reward.toFixed(1)}</strong>${trend} ·
-        ◆ <strong>${epRec.diamonds}</strong> robos ·
-        ✓ <strong>${epRec.escapes}</strong> escapes ·
-        ✕ <strong>${epRec.eliminations}</strong> eliminados.<br/>
-        <span style="color:#94a3b8">${verdict}</span>
-      </div>
-    `;
+    const frag = document.createDocumentFragment();
+    frag.appendChild(document.createTextNode("Recompensa media: "));
+    const rStrong = document.createElement("strong");
+    rStrong.textContent = epRec.mean_reward.toFixed(1);
+    frag.appendChild(rStrong);
 
-    pushTimeline(
-      "round",
-      `Fin #${epRec.episode}`,
-      `📊 <b>Ronda #${epRec.episode}</b>: Recomp. media <b>${epRec.mean_reward.toFixed(1)}</b> · ${epRec.diamonds} ◆ · ${epRec.escapes} escapes · ${epRec.eliminations} eliminados`
+    if (prev) {
+      const trendSpan = document.createElement("span");
+      if (deltaR >= 1.5) {
+        trendSpan.className = "lr-trend-up";
+        trendSpan.textContent = ` (+${deltaR.toFixed(1)})`;
+      } else if (deltaR <= -1.5) {
+        trendSpan.className = "lr-trend-down";
+        trendSpan.textContent = ` (${deltaR.toFixed(1)})`;
+      } else {
+        trendSpan.className = "lr-trend-flat";
+        trendSpan.textContent = " (estable)";
+      }
+      frag.appendChild(trendSpan);
+    }
+
+    frag.appendChild(
+      document.createTextNode(
+        ` · ${epRec.diamonds} diamantes · ${epRec.escapes} escapes · ${epRec.eliminations} eliminados`
+      )
     );
-  }
 
-  function updateLiveNarrator(msg) {
-    // Throttle narrator text updates slightly (~5 Hz) so prose stays comfortably readable
-    const now = performance.now();
-    if (now - lastNarratorFrame < 220) return;
-    lastNarratorFrame = now;
+    const verdictEl = document.createElement("span");
+    verdictEl.className = "lr-verdict";
+    verdictEl.textContent = verdict;
+    frag.appendChild(verdictEl);
 
-    const r = msg.render;
-    const a = msg.agent;
-    const t = msg.totals;
-    const tel = msg.telemetry;
-    const badge = $("narrator-badge") || $("narrator-phase");
-
-    // 1. Determine AI learning stage badge
-    if (a.eval_mode) {
-      badge.textContent = "🎯 SOLO DEMO (ε=0)";
-      badge.className = "narrator-badge phase-master";
-    } else if (t.best_escape_rate >= 30 || a.epsilon < 0.22) {
-      badge.textContent = "🏆 ESTRATEGIA MAESTRA";
-      badge.className = "narrator-badge phase-master";
-    } else if (a.epsilon < 0.62 || t.diamonds > 0) {
-      badge.textContent = "🧠 APRENDIENDO SIGILO";
-      badge.className = "narrator-badge phase-learn";
-    } else {
-      badge.textContent = "🧪 EXPLORACIÓN INICIAL";
-      badge.className = "narrator-badge";
-    }
-
-    // 2. Describe what is happening RIGHT NOW with the focused agent & squad
-    const focused = r.agents.find((ag) => ag.focused && ag.alive);
-    const deadNow = r.num_agents - r.alive_count - r.extracted_count;
-
-    if (msg.control.burst_running) {
-      $("narrator-headline").textContent = `Entrenamiento turbo activo (${msg.control.burst_done}/${msg.control.burst_target} episodios)...`;
-      $("narrator-detail").textContent = `PyTorch está ejecutando miles de experiencias paralelas y ajustando la red Double Dueling DQN (${a.train_steps.toLocaleString()} pasos de gradiente).`;
-      return;
-    }
-
-    if (focused && tel) {
-      const actText = ACTION_SPANISH[tel.best_action] || "moverse";
-      const goalTxt = focused.has_diamond
-        ? "lleva el ◆ DIAMANTE y huye hacia la Extracción"
-        : "infiltra el museo rumbo al ◆ Diamante";
-      const whyWait =
-        tel.best_action === 0
-          ? " — detectó peligro cercano por LIDAR y espera el momento seguro."
-          : ` (decisión DQN: ${actText}, valor V(s)=${tel.state_value.toFixed(1)}).`;
-
-      $("narrator-headline").textContent = `Ahora: Agente Líder #${focused.id} ${goalTxt}${whyWait}`;
-    } else {
-      $("narrator-headline").textContent = `Ronda #${r.episode + 1} cerrando: preparando el siguiente escuadrón con pesos actualizados.`;
-    }
-
-    // 3. Squad live summary line
-    const phaseTip = a.eval_mode
-      ? "Modo demostración activo: cero decisiones aleatorias."
-      : a.epsilon > 0.6
-        ? `Exploración alta (ε=${a.epsilon.toFixed(2)}): prueban rutas al azar y aprenden de cada eliminación.`
-        : `Explotando conocimiento (ε=${a.epsilon.toFixed(2)}): aplican lo aprendido sobre láseres y conos de visión.`;
-
-    $("narrator-detail").textContent =
-      `En esta ronda: ${r.alive_count} vivos, ${deadNow} eliminados, ${r.diamond_carriers} con diamante, ${r.extracted_count} escapes. ${phaseTip}`;
+    elLrBody.replaceChildren(frag);
   }
 
   // ───────────────────────────────────────────────────────────────────────────
-  // WebSocket Connection & State Sync
+  // Brain Telemetry Easing (Q-compass & Neural Net)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  function cloneArray(arr) {
+    return Array.isArray(arr) ? arr.slice() : [];
+  }
+
+  function easeArray(cur, target, alpha) {
+    if (!target || !target.length) return 0;
+    if (!cur || cur.length !== target.length) {
+      return 1;
+    }
+    let maxDiff = 0;
+    for (let i = 0; i < target.length; i++) {
+      const diff = target[i] - cur[i];
+      const absDiff = Math.abs(diff);
+      if (absDiff > maxDiff) maxDiff = absDiff;
+      cur[i] = absDiff < 0.0005 ? target[i] : cur[i] + diff * alpha;
+    }
+    return maxDiff;
+  }
+
+  function stepBrainTelemetry(dtMs, nowMs) {
+    if (!targetTelemetry) return;
+
+    const alpha = prefersReducedMotion ? 1 : 1 - Math.exp(-Math.max(0, dtMs) / BRAIN_TAU_MS);
+    let maxDiff = 0;
+
+    if (!displayTelemetry) {
+      displayTelemetry = {
+        best_action: targetTelemetry.best_action,
+        state_value: targetTelemetry.state_value,
+        q_values: cloneArray(targetTelemetry.q_values),
+        layers: {
+          input: cloneArray(targetTelemetry.layers?.input),
+          h1: cloneArray(targetTelemetry.layers?.h1),
+          h2: cloneArray(targetTelemetry.layers?.h2),
+        },
+      };
+      brainForceDraw = true;
+    } else {
+      if (displayTelemetry.best_action !== targetTelemetry.best_action) {
+        displayTelemetry.best_action = targetTelemetry.best_action;
+        brainForceDraw = true;
+      }
+      displayTelemetry.state_value = targetTelemetry.state_value;
+
+      if (
+        !displayTelemetry.q_values ||
+        displayTelemetry.q_values.length !== (targetTelemetry.q_values?.length || 0)
+      ) {
+        displayTelemetry.q_values = cloneArray(targetTelemetry.q_values);
+        brainForceDraw = true;
+      } else {
+        maxDiff = Math.max(maxDiff, easeArray(displayTelemetry.q_values, targetTelemetry.q_values, alpha));
+      }
+
+      const tLayers = targetTelemetry.layers || {};
+      const dLayers = displayTelemetry.layers;
+      for (const key of ["input", "h1", "h2"]) {
+        const tgt = tLayers[key] || [];
+        if (!dLayers[key] || dLayers[key].length !== tgt.length) {
+          dLayers[key] = cloneArray(tgt);
+          brainForceDraw = true;
+        } else {
+          maxDiff = Math.max(maxDiff, easeArray(dLayers[key], tgt, alpha));
+        }
+      }
+    }
+
+    const settled = maxDiff < 0.002 && !brainForceDraw;
+    if (settled) return;
+    if (nowMs - lastBrainDraw < BRAIN_INTERVAL_MS) return;
+
+    lastBrainDraw = nowMs;
+    brainForceDraw = false;
+    window.RLCharts.drawQCompass(compassCanvas, displayTelemetry);
+    window.RLCharts.drawNeuralNet(netCanvas, displayTelemetry);
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Panel DOM Updates (~8 Hz max, diffed writes)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  function updatePanels(nowMs) {
+    flushRoundSummary();
+    flushPendingLogs();
+
+    if (chartDirty) {
+      chartDirty = false;
+      window.RLCharts.drawLearningChart(chartCanvas, history);
+    }
+
+    if (!latestState) return;
+
+    const msg = latestState;
+    const r = msg.render;
+    const a = msg.agent;
+    const c = msg.control;
+    const t = msg.totals;
+    const tel = msg.telemetry;
+
+    // Resolve optimistic states vs server states
+    const isPaused =
+      optimistic.paused !== null && nowMs < optimistic.pausedUntil
+        ? optimistic.paused
+        : Boolean(c.paused);
+    if (Boolean(c.paused) === optimistic.paused) optimistic.paused = null;
+
+    const currentSpeed =
+      optimistic.speed !== null && nowMs < optimistic.speedUntil
+        ? optimistic.speed
+        : c.speed;
+    if (c.speed === optimistic.speed) optimistic.speed = null;
+
+    const evalMode =
+      optimistic.evalMode !== null && nowMs < optimistic.evalUntil
+        ? optimistic.evalMode
+        : Boolean(a.eval_mode);
+    if (Boolean(a.eval_mode) === optimistic.evalMode) optimistic.evalMode = null;
+
+    humanModeActive =
+      optimistic.human !== null && nowMs < optimistic.humanUntil
+        ? optimistic.human
+        : Boolean(c.human_enabled);
+    if (Boolean(c.human_enabled) === optimistic.human) optimistic.human = null;
+
+    const burstRunning = Boolean(c.burst_running) || (optimistic.burstPending && nowMs < optimistic.burstUntil);
+    if (c.burst_running) optimistic.burstPending = false;
+
+    // Header & Level info
+    setText(
+      elModelArch,
+      `Double Dueling DQN · ${(a.total_params / 1000).toFixed(1)}k · ${a.device.toUpperCase()}`
+    );
+    setText(elLevelTitle, r.level_name);
+    setText(elLevelSubtitle, r.level_subtitle);
+
+    for (const btn of levelBtns) {
+      setTabSelected(btn, Number(btn.dataset.level) === r.level_id);
+    }
+    if (
+      r.level_id === 0 &&
+      r.seed !== null &&
+      r.seed !== undefined &&
+      document.activeElement !== elInputSeed
+    ) {
+      elInputSeed.value = String(r.seed);
+    }
+
+    // Status line: phase, headline, detail, fixed-width counters
+    if (evalMode) {
+      setText(elPhase, "Modo demo");
+      setClass(elPhase, "phase-badge phase-master");
+    } else if (t.best_escape_rate >= 30 || a.epsilon < 0.22) {
+      setText(elPhase, "Estrategia maestra");
+      setClass(elPhase, "phase-badge phase-master");
+    } else if (a.epsilon < 0.62 || t.diamonds > 0) {
+      setText(elPhase, "Aprendiendo sigilo");
+      setClass(elPhase, "phase-badge phase-learn");
+    } else {
+      setText(elPhase, "Exploración");
+      setClass(elPhase, "phase-badge");
+    }
+
+    const deadNow = Math.max(0, r.num_agents - r.alive_count - r.extracted_count);
+    if (burstRunning) {
+      const done = c.burst_running ? c.burst_done : 0;
+      const target = c.burst_running ? c.burst_target : 40;
+      setText(elHeadline, `Entrenamiento acelerado en curso (${done} de ${target} rondas)`);
+      setText(
+        elDetail,
+        `PyTorch procesa experiencias en paralelo (${a.train_steps.toLocaleString()} pasos de gradiente).`
+      );
+    } else {
+      const focused = r.agents.find((ag) => ag.focused && ag.alive);
+      if (focused && tel) {
+        const actText = ACTION_SPANISH[tel.best_action] || "moverse";
+        const goalTxt = focused.has_diamond
+          ? "lleva el diamante hacia extracción"
+          : "avanza hacia el diamante";
+        const reason =
+          tel.best_action === 0
+            ? " — detecta peligro cercano y espera"
+            : ` — decide ${actText} (V=${tel.state_value.toFixed(1)})`;
+        setText(elHeadline, `Agente líder #${focused.id} ${goalTxt}${reason}`);
+      } else {
+        setText(elHeadline, `Ronda #${r.episode + 1} cerrando: preparando siguiente escuadrón.`);
+      }
+
+      const phaseTip = evalMode
+        ? "Sin exploración aleatoria (ε=0)."
+        : a.epsilon > 0.6
+          ? `Exploración alta (ε=${a.epsilon.toFixed(2)}): prueban rutas nuevas.`
+          : `Explotando política (ε=${a.epsilon.toFixed(2)}): aplican lo aprendido.`;
+      setText(
+        elDetail,
+        `${r.alive_count} vivos, ${deadNow} eliminados, ${r.diamond_carriers} con diamante, ${r.extracted_count} escapes. ${phaseTip}`
+      );
+    }
+
+    setText(elHudAlive, `${r.alive_count}/${r.num_agents}`);
+    setText(elHudDiamonds, r.diamond_carriers);
+    setText(elHudEscapes, r.extracted_count);
+    setText(elHudStep, `${r.step}/${r.max_steps}`);
+
+    // Dock row 1: pause, speeds, turbo burst button, demo mode
+    setPressed(elBtnPause, isPaused);
+    setHidden(elIconPause, isPaused);
+    setHidden(elIconPlay, !isPaused);
+    elBtnPause.setAttribute("aria-label", isPaused ? "Reanudar simulación" : "Pausar simulación");
+
+    for (const btn of speedBtns) {
+      setPressed(btn, btn.dataset.speed === currentSpeed);
+    }
+
+    if (burstRunning) {
+      const done = c.burst_running ? c.burst_done : 0;
+      const target = Math.max(1, c.burst_running ? c.burst_target : 40);
+      const frac = c.burst_running ? done / target : 0.03;
+      elBtnBurst.classList.add("is-running");
+      elBtnBurst.disabled = true;
+      setScaleX(elBurstFill, frac);
+      setText(elBurstLabel, `${done} de ${target} rondas`);
+    } else {
+      elBtnBurst.classList.remove("is-running");
+      elBtnBurst.disabled = false;
+      setScaleX(elBurstFill, 0);
+      setText(elBurstLabel, "Entrenar 40 rondas");
+    }
+
+    setPressed(elBtnEval, evalMode);
+    setPressed(elBtnHuman, humanModeActive);
+    setHidden(elHumanBanner, !humanModeActive);
+
+    // Compact metrics
+    setText(elKpiEpisode, r.episode);
+    setText(elKpiTrainSteps, `${a.train_steps.toLocaleString()} pasos grad.`);
+    setText(elKpiBestEscape, `${t.best_escape_rate}%`);
+    setText(elKpiTotalEscapes, `${t.escapes} escapes · ${t.diamonds} diam.`);
+    setText(elKpiEpsilon, evalMode ? "0.00 (Demo)" : a.epsilon.toFixed(3));
+    setScaleX(elEpsBar, evalMode ? 0 : a.epsilon);
+    setText(elKpiLoss, a.loss.toFixed(3));
+    setText(
+      elKpiBuffer,
+      `${(a.buffer_size / 1000).toFixed(1)}k / ${Math.round(a.buffer_capacity / 1000)}k exp.`
+    );
+    const sps = typeof c.steps_per_sec === "number" ? c.steps_per_sec : 0;
+    setText(elKpiSps, `${sps.toLocaleString()} pasos/s`);
+
+    // Brain meta pills
+    if (tel) {
+      setText(elHudVval, `V(s): ${tel.state_value.toFixed(1)}`);
+      setText(elHudAction, `Acción: ${window.RLCharts.COMPASS_LABELS[tel.best_action]}`);
+    }
+
+    // Models dropdown sync + quick-load button
+    const modelsList = msg.models || [];
+    const mJson = JSON.stringify(modelsList);
+    if (mJson !== lastModelsJson) {
+      lastModelsJson = mJson;
+      const prev = elSelModels.value;
+      const hasPretrained = modelsList.some((m) => m.name === "nivel1_entrenado.pt");
+      setHidden(elBtnQuickLoad, !hasPretrained);
+
+      const frag = document.createDocumentFragment();
+      if (!modelsList.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Sin modelos guardados";
+        frag.appendChild(opt);
+      } else {
+        for (const m of modelsList) {
+          const opt = document.createElement("option");
+          opt.value = m.name;
+          opt.textContent = `${m.name} (${m.size_kb} KB)`;
+          frag.appendChild(opt);
+        }
+      }
+      elSelModels.replaceChildren(frag);
+      if (prev && modelsList.some((m) => m.name === prev)) {
+        elSelModels.value = prev;
+      }
+    }
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Single requestAnimationFrame Loop
+  // ───────────────────────────────────────────────────────────────────────────
+
+  let lastFrameTime = performance.now();
+
+  function tick(nowMs) {
+    const dtMs = Math.min(100, Math.max(0, nowMs - lastFrameTime));
+    lastFrameTime = nowMs;
+
+    // 1. Render museum arena via parallel renderer contract
+    if (typeof renderer.frame === "function") {
+      renderer.frame(nowMs);
+    }
+
+    // 2. Ease & draw compass + neural net (max 30 fps, skip when settled)
+    stepBrainTelemetry(dtMs, nowMs);
+
+    // 3. Throttled DOM panel updates (~8 Hz max, or immediate on user click)
+    if (panelDirty && (forcePanelNow || nowMs - lastPanelUpdate >= PANEL_INTERVAL_MS)) {
+      panelDirty = false;
+      forcePanelNow = false;
+      lastPanelUpdate = nowMs;
+      updatePanels(nowMs);
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  // Observe chart container resizes so DPR & layout stay crisp
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === chartCanvas) {
+          chartDirty = true;
+          panelDirty = true;
+        } else if (entry.target === compassCanvas || entry.target === netCanvas) {
+          brainForceDraw = true;
+        }
+      }
+    });
+    ro.observe(chartCanvas);
+    ro.observe(compassCanvas);
+    ro.observe(netCanvas);
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // WebSocket Connection & Server Message Ingestion
   // ───────────────────────────────────────────────────────────────────────────
 
   function connect() {
@@ -217,13 +722,13 @@
     ws = new WebSocket(`${proto}://${location.host}/ws`);
 
     ws.onopen = () => {
-      $("conn-dot").className = "status-dot online";
-      $("conn-label").textContent = "PyTorch Backend Conectado";
+      setClass(elConnDot, "status-dot online");
+      setText(elConnLabel, "Conectado");
     };
 
     ws.onclose = () => {
-      $("conn-dot").className = "status-dot offline";
-      $("conn-label").textContent = "Reconectando con Python...";
+      setClass(elConnDot, "status-dot offline");
+      setText(elConnLabel, "Reconectando...");
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, 1400);
     };
@@ -238,155 +743,77 @@
   function handleServerState(msg) {
     latestState = msg;
 
+    // Contract: push state to renderer (it ingests events and renders in frame())
+    if (typeof renderer.pushState === "function") {
+      renderer.pushState(msg.render);
+    }
+
+    // History & new episodes
     if (msg.history) {
       history = msg.history;
-      window.RLCharts.drawLearningChart(chartCanvas, history);
+      chartDirty = true;
       if (history.length) {
-        updateRoundSummary(history[history.length - 1]);
+        pendingRoundSummary = history[history.length - 1];
+        pendingPrevEpisode = history.length >= 2 ? history[history.length - 2] : null;
       }
     } else if (msg.new_episodes && msg.new_episodes.length) {
       for (const ep of msg.new_episodes) {
+        const prev = history.length ? history[history.length - 1] : null;
         history.push(ep);
         if (history.length > 350) history.shift();
-        updateRoundSummary(ep);
+        pendingRoundSummary = ep;
+        pendingPrevEpisode = prev;
+        queueLog("round", `Fin #${ep.episode}`, [
+          { bold: `Ronda #${ep.episode}` },
+          {
+            text: `: media ${ep.mean_reward.toFixed(1)} · ${ep.diamonds} diam. · ${ep.escapes} escapes · ${ep.eliminations} elim.`,
+          },
+        ]);
       }
-      window.RLCharts.drawLearningChart(chartCanvas, history);
+      chartDirty = true;
     }
 
-    if (msg.toast) showToast(msg.toast);
+    // Queue step events for coalesced log flush
+    queueTimelineEvents(msg.render.events, msg.render.episode, msg.render.step);
 
-    const r = msg.render;
-    const a = msg.agent;
-    const c = msg.control;
-    const t = msg.totals;
-
-    // Render Museum Canvas + Events + Timeline
-    renderer.ingestEvents(r.events);
-    ingestTimelineEvents(r.events, r.episode, r.step);
-    renderer.render(r);
-
-    // Update live Narrator
-    updateLiveNarrator(msg);
-
-    // Header & Level info
-    $("model-arch").textContent = `PyTorch Double Dueling DQN (${(a.total_params / 1000).toFixed(1)}k params · ${a.device.toUpperCase()})`;
-    $("level-title").textContent = `${r.level_name}`;
-    $("level-subtitle").textContent = r.level_subtitle;
-
-    document.querySelectorAll(".lvl-btn").forEach((btn) => {
-      btn.classList.toggle("active", Number(btn.dataset.level) === r.level_id);
-    });
-    if (r.level_id === 0 && r.seed !== null && r.seed !== undefined && document.activeElement !== $("input-seed")) {
-      $("input-seed").value = String(r.seed);
-    }
-
-    // Wave pills
-    $("hud-alive").textContent = `${r.alive_count}/${r.num_agents}`;
-    $("hud-diamonds").textContent = r.diamond_carriers;
-    $("hud-escapes").textContent = r.extracted_count;
-    $("hud-step").textContent = `${r.step}/${r.max_steps}`;
-
-    // Playback & mode controls
-    $("btn-pause").textContent = c.paused ? "▶" : "⏸";
-    document.querySelectorAll(".spd-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.speed === c.speed);
-    });
-
-    humanModeActive = Boolean(c.human_enabled);
-    $("btn-human").classList.toggle("active", humanModeActive);
-    $("human-banner").classList.toggle("hidden", !humanModeActive);
-    $("btn-eval").classList.toggle("active", Boolean(a.eval_mode));
-
-    // Burst progress bar
-    const burstWrap = $("burst-bar-wrap");
-    const burstBtn = $("btn-burst");
-    if (c.burst_running) {
-      burstWrap.classList.remove("hidden");
-      burstBtn.disabled = true;
-      const pct = Math.round((100 * c.burst_done) / Math.max(1, c.burst_target));
-      $("burst-bar-fill").style.width = `${pct}%`;
-      $("burst-bar-text").textContent = `Entrenando Double Dueling DQN en PyTorch: ${c.burst_done} / ${c.burst_target} episodios (${pct}%)`;
-    } else {
-      burstWrap.classList.add("hidden");
-      burstBtn.disabled = false;
-    }
-
-    // KPI Cards
-    $("kpi-episode").textContent = r.episode;
-    $("kpi-train-steps").textContent = `${a.train_steps.toLocaleString()} pasos grad.`;
-    $("kpi-best-escape").textContent = `${t.best_escape_rate}%`;
-    $("kpi-total-escapes").textContent = `${t.escapes} escapes · ${t.diamonds} ◆`;
-    const epsDisplay = a.eval_mode ? "0.00 (Demo)" : a.epsilon.toFixed(3);
-    $("kpi-epsilon").textContent = epsDisplay;
-    $("eps-bar").style.width = `${Math.round((a.eval_mode ? 0 : a.epsilon) * 100)}%`;
-    $("kpi-loss").textContent = a.loss.toFixed(3);
-    $("kpi-buffer").textContent = `${(a.buffer_size / 1000).toFixed(1)}k / ${Math.round(a.buffer_capacity / 1000)}k exp.`;
-
-    // Neural Brain Telemetry
+    // Update target telemetry for rAF brain easing
     if (msg.telemetry) {
-      $("hud-vval").textContent = `V(s): ${msg.telemetry.state_value.toFixed(1)}`;
-      $("hud-action").textContent = `ACT: ${window.RLCharts.COMPASS_LABELS[msg.telemetry.best_action]}`;
-      window.RLCharts.drawQCompass(compassCanvas, msg.telemetry);
-      window.RLCharts.drawNeuralNet(netCanvas, msg.telemetry);
+      targetTelemetry = msg.telemetry;
     }
 
-    // Models dropdown sync + quick-load button for pre-trained model
-    const mJson = JSON.stringify(msg.models || []);
-    if (mJson !== lastModelsJson) {
-      lastModelsJson = mJson;
-      const sel = $("sel-models");
-      const prev = sel.value;
-      sel.innerHTML = "";
-      const hasPretrained = (msg.models || []).some((m) => m.name === "nivel1_entrenado.pt");
-      $("btn-quick-load").classList.toggle("hidden", !hasPretrained);
-
-      if (!msg.models || !msg.models.length) {
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "— Sin modelos guardados —";
-        sel.appendChild(opt);
-      } else {
-        for (const m of msg.models) {
-          const opt = document.createElement("option");
-          opt.value = m.name;
-          opt.textContent = `${m.name} (${m.size_kb} KB)`;
-          sel.appendChild(opt);
-        }
-        if (prev && msg.models.some((m) => m.name === prev)) sel.value = prev;
-      }
+    if (msg.toast) {
+      showToast(msg.toast);
     }
+
+    panelDirty = true;
   }
 
   // ───────────────────────────────────────────────────────────────────────────
-  // UI Controls & Tabs Wiring
+  // UI Controls & Wiring
   // ───────────────────────────────────────────────────────────────────────────
 
-  document.querySelectorAll(".deck-tab").forEach((btn) => {
+  deckTabs.forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
-      document.querySelectorAll(".deck-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      deckTabs.forEach((b) => setTabSelected(b, b === btn));
       $("pane-log").classList.toggle("active", target === "log");
       $("pane-models").classList.toggle("active", target === "models");
     });
   });
 
-  const genPopover = $("gen-world-popover");
-  const genBtn = $("btn-gen-world");
-  const seedInput = $("input-seed");
-
   function setGenPopoverOpen(open) {
-    genPopover.classList.toggle("hidden", !open);
-    genBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    setHidden(elGenPopover, !open);
+    elGenBtn.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) {
-      setTimeout(() => seedInput.focus(), 0);
+      setTimeout(() => elInputSeed.focus(), 0);
     }
   }
 
   function submitProceduralSeed() {
-    const raw = seedInput.value.trim();
+    const raw = elInputSeed.value.trim();
     if (!raw || !/^-?\d+$/.test(raw)) {
       showToast("Ingresa una semilla numérica válida");
-      seedInput.focus();
+      elInputSeed.focus();
       return;
     }
     const seed = Number.parseInt(raw, 10);
@@ -394,11 +821,11 @@
     setGenPopoverOpen(false);
   }
 
-  document.querySelectorAll(".lvl-btn").forEach((btn) => {
+  levelBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       const lvl = Number(btn.dataset.level);
       if (lvl === 0) {
-        const isClosed = genPopover.classList.contains("hidden");
+        const isClosed = elGenPopover.classList.contains("hidden");
         setGenPopoverOpen(isClosed);
         return;
       }
@@ -408,7 +835,7 @@
   });
 
   $("btn-generate-map").addEventListener("click", submitProceduralSeed);
-  seedInput.addEventListener("keydown", (ev) => {
+  elInputSeed.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       submitProceduralSeed();
@@ -418,61 +845,104 @@
   });
 
   document.addEventListener("click", (ev) => {
-    if (genPopover.classList.contains("hidden")) return;
+    if (elGenPopover.classList.contains("hidden")) return;
     if (!ev.target.closest(".level-tabs-wrap")) {
       setGenPopoverOpen(false);
     }
   });
 
-  $("btn-pause").addEventListener("click", () => {
-    const currentlyPaused = latestState?.control?.paused || false;
-    send({ cmd: "pause", value: !currentlyPaused });
+  elBtnPause.addEventListener("click", () => {
+    const currentlyPaused =
+      optimistic.paused !== null && performance.now() < optimistic.pausedUntil
+        ? optimistic.paused
+        : Boolean(latestState?.control?.paused);
+    const next = !currentlyPaused;
+    optimistic.paused = next;
+    optimistic.pausedUntil = performance.now() + 450;
+    panelDirty = true;
+    forcePanelNow = true;
+    send({ cmd: "pause", value: next });
   });
 
-  document.querySelectorAll(".spd-btn").forEach((btn) => {
+  speedBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      send({ cmd: "speed", value: btn.dataset.speed });
+      const spd = btn.dataset.speed;
+      optimistic.speed = spd;
+      optimistic.speedUntil = performance.now() + 450;
+      panelDirty = true;
+      forcePanelNow = true;
+      send({ cmd: "speed", value: spd });
     });
   });
 
-  $("btn-burst").addEventListener("click", () => {
+  elBtnBurst.addEventListener("click", () => {
+    if (elBtnBurst.disabled) return;
+    optimistic.burstPending = true;
+    optimistic.burstUntil = performance.now() + 1500;
+    panelDirty = true;
+    forcePanelNow = true;
     send({ cmd: "train_burst", episodes: 40 });
   });
 
-  $("btn-quick-load").addEventListener("click", () => {
+  elBtnQuickLoad.addEventListener("click", () => {
+    optimistic.evalMode = true;
+    optimistic.evalUntil = performance.now() + 450;
     send({ cmd: "load_model", name: "nivel1_entrenado.pt" });
     send({ cmd: "eval_mode", value: true });
-    pushTimeline("round", "Modelo", "🏆 Cargado <b>nivel1_entrenado.pt</b> en Modo Demostración (ε=0)");
+    queueLog("round", "Modelo", [
+      { text: "Cargado " },
+      { bold: "nivel1_entrenado.pt" },
+      { text: " en modo demo (ε=0)" },
+    ]);
+    panelDirty = true;
+    forcePanelNow = true;
   });
 
-  $("tog-lidar").addEventListener("click", (e) => {
+  elTogLidar.addEventListener("click", () => {
     renderer.showLidar = !renderer.showLidar;
-    e.currentTarget.classList.toggle("active", renderer.showLidar);
+    setPressed(elTogLidar, renderer.showLidar);
   });
 
-  $("tog-cones").addEventListener("click", (e) => {
+  elTogCones.addEventListener("click", () => {
     renderer.showCones = !renderer.showCones;
-    e.currentTarget.classList.toggle("active", renderer.showCones);
+    setPressed(elTogCones, renderer.showCones);
   });
 
-  $("tog-trails").addEventListener("click", (e) => {
+  elTogTrails.addEventListener("click", () => {
     renderer.showTrails = !renderer.showTrails;
-    e.currentTarget.classList.toggle("active", renderer.showTrails);
+    setPressed(elTogTrails, renderer.showTrails);
   });
 
-  $("tog-sound").addEventListener("click", (e) => {
+  elTogSound.addEventListener("click", () => {
     const on = audio.toggle();
-    e.currentTarget.classList.toggle("active", on);
-    e.currentTarget.textContent = on ? "🔊 Sonido ON" : "🔇 Sonido";
+    setPressed(elTogSound, on);
+    setHidden(elIconSoundOff, on);
+    setHidden(elIconSoundOn, !on);
+    setText(elSoundLabel, on ? "Sonido activo" : "Sonido");
+    elTogSound.setAttribute("aria-label", on ? "Silenciar sonido" : "Activar sonido");
   });
 
-  $("btn-human").addEventListener("click", () => {
-    send({ cmd: "human_mode", value: !humanModeActive });
+  elBtnHuman.addEventListener("click", () => {
+    const next = !humanModeActive;
+    optimistic.human = next;
+    optimistic.humanUntil = performance.now() + 450;
+    humanModeActive = next;
+    panelDirty = true;
+    forcePanelNow = true;
+    send({ cmd: "human_mode", value: next });
   });
 
-  $("btn-eval").addEventListener("click", () => {
-    const cur = latestState?.agent?.eval_mode || false;
-    send({ cmd: "eval_mode", value: !cur });
+  elBtnEval.addEventListener("click", () => {
+    const cur =
+      optimistic.evalMode !== null && performance.now() < optimistic.evalUntil
+        ? optimistic.evalMode
+        : Boolean(latestState?.agent?.eval_mode);
+    const next = !cur;
+    optimistic.evalMode = next;
+    optimistic.evalUntil = performance.now() + 450;
+    panelDirty = true;
+    forcePanelNow = true;
+    send({ cmd: "eval_mode", value: next });
   });
 
   $("sel-squad").addEventListener("change", (e) => {
@@ -480,12 +950,12 @@
   });
 
   $("btn-save-model").addEventListener("click", () => {
-    const name = $("input-model-name").value.trim() || `museo_nivel${latestState?.render?.level_id || 1}`;
+    const name = elInputModelName.value.trim() || `museo_nivel${latestState?.render?.level_id || 1}`;
     send({ cmd: "save_model", name });
   });
 
   $("btn-load-model").addEventListener("click", () => {
-    const name = $("sel-models").value;
+    const name = elSelModels.value;
     if (!name) {
       showToast("Primero guarda un modelo o selecciona uno");
       return;
@@ -494,12 +964,18 @@
   });
 
   $("btn-reset-brain").addEventListener("click", () => {
-    timelineItems = [];
-    renderTimeline();
-    $("last-round-summary").innerHTML = `
-      <div class="lr-title">📊 Resumen de la última ronda</div>
-      <div class="lr-body">Red neuronal reiniciada a cero. Observa en la bitácora cómo comienza desde la exploración inicial.</div>
-    `;
+    pendingLogEntries.length = 0;
+    pendingRoundSummary = null;
+    pendingPrevEpisode = null;
+
+    const empty = document.createElement("div");
+    empty.className = "tl-empty";
+    empty.textContent = "Esperando los primeros eventos del museo...";
+    elTimelineFeed.replaceChildren(empty);
+
+    setText(elLrTitle, "Resumen de la última ronda");
+    elLrBody.textContent =
+      "Red neuronal reiniciada a cero. Observa en la bitácora cómo comienza desde la exploración inicial.";
     send({ cmd: "reset_brain" });
   });
 
@@ -507,37 +983,33 @@
     send({ cmd: "editor_reset_map" });
   });
 
-  // Presentation Guide Modal
-  $("btn-guide").addEventListener("click", () => $("guide-modal").classList.remove("hidden"));
-  $("btn-close-guide").addEventListener("click", () => $("guide-modal").classList.add("hidden"));
-  $("guide-modal").addEventListener("click", (e) => {
-    if (e.target.id === "guide-modal") $("guide-modal").classList.add("hidden");
+  // Guide Modal
+  function closeGuideModal() {
+    setHidden(elGuideModal, true);
+  }
+
+  $("btn-guide").addEventListener("click", () => setHidden(elGuideModal, false));
+  $("btn-close-guide").addEventListener("click", closeGuideModal);
+  elGuideModal.addEventListener("click", (e) => {
+    if (e.target === elGuideModal) closeGuideModal();
   });
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Live Map Editor ("Modo Profesor")
+  // Live Map Editor
   // ───────────────────────────────────────────────────────────────────────────
 
-  const EDITOR_HINTS = {
-    pillar: "🛠️ EDITOR: Haz clic en el plano para colocar un PILAR (ocluye conos y recalcula rutas)",
-    laser: "🛠️ EDITOR: Haz clic y ARRASTRA para instalar una BARRERA LÁSER temporizada",
-    camera: "🛠️ EDITOR: Haz clic para instalar una CÁMARA de vigilancia rotativa",
-    erase: "🛠️ EDITOR: Haz clic sobre un pilar, láser o cámara para ELIMINARLO",
-  };
-
-  document.querySelectorAll(".ed-btn").forEach((btn) => {
+  editorBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       editorTool = btn.dataset.tool;
       renderer.editorTool = editorTool;
       renderer.laserDragStart = null;
-      document.querySelectorAll(".ed-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      const banner = $("editor-banner");
+      editorBtns.forEach((b) => setPressed(b, b === btn));
       if (editorTool === "none") {
-        banner.classList.add("hidden");
+        setHidden(elEditorBanner, true);
         canvas.style.cursor = "default";
       } else {
-        banner.textContent = EDITOR_HINTS[editorTool] || "";
-        banner.classList.remove("hidden");
+        setText(elEditorBanner, EDITOR_HINTS[editorTool] || "");
+        setHidden(elEditorBanner, false);
         canvas.style.cursor = "crosshair";
       }
     });
@@ -545,9 +1017,11 @@
 
   function canvasCoords(ev) {
     const rect = canvas.getBoundingClientRect();
+    const logicalW = renderer.logicalW || 900;
+    const logicalH = renderer.logicalH || 560;
     return {
-      x: ((ev.clientX - rect.left) / rect.width) * renderer.logicalW,
-      y: ((ev.clientY - rect.top) / rect.height) * renderer.logicalH,
+      x: ((ev.clientX - rect.left) / rect.width) * logicalW,
+      y: ((ev.clientY - rect.top) / rect.height) * logicalH,
     };
   }
 
@@ -583,7 +1057,7 @@
   });
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Human vs AI Keyboard Input (WASD / Arrow Keys -> 9 Discrete Actions)
+  // Global Keyboard Shortcuts & Human vs AI Input
   // ───────────────────────────────────────────────────────────────────────────
 
   function computeHumanAction() {
@@ -615,6 +1089,17 @@
   }
 
   window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (!elGuideModal.classList.contains("hidden")) {
+        closeGuideModal();
+        return;
+      }
+      if (!elGenPopover.classList.contains("hidden")) {
+        setGenPopoverOpen(false);
+        return;
+      }
+    }
+
     if (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT") return;
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(ev.code)) {
       if (humanModeActive) ev.preventDefault();
@@ -628,6 +1113,7 @@
     syncHumanInput();
   });
 
-  // Connect!
+  // Start rAF loop & connect to WebSocket
+  requestAnimationFrame(tick);
   connect();
 })();

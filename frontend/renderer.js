@@ -12,6 +12,12 @@ class MuseumRenderer {
     this.audio = audio;
     this.logicalW = 900;
     this.logicalH = 560;
+    this._backingW = 0;
+    this._backingH = 0;
+    this._dpr = 1;
+    this._cssW = this.logicalW;
+    this._cssH = this.logicalH;
+    this._resizeObserver = null;
     this._setupHiDPI();
 
     this.showLidar = true;
@@ -29,6 +35,38 @@ class MuseumRenderer {
     this.laserDragStart = null;
     this.frameTick = 0;
 
+    // Interpolation queue & timing
+    this._queue = [];
+    this._lastPushTime = null;
+    this._emaInterval = null;
+    this._targetDelay = 52;
+    this._delay = 52;
+    this._lastFrameTime = null;
+    this._tabWasHidden = false;
+
+    // Offscreen caches & vignette cache
+    this._floorCanvas = null;
+    this._floorKey = null;
+    this._obstaclesCanvas = null;
+    this._obsKey = null;
+    this._vignetteGrad = null;
+    this._vignetteKey = null;
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this._tabWasHidden = true;
+        } else if (this._tabWasHidden) {
+          this._tabWasHidden = false;
+          if (this._queue.length > 1) {
+            this._queue = [this._queue[this._queue.length - 1]];
+          }
+          this._lastFrameTime = null;
+          this._lastPushTime = null;
+        }
+      });
+    }
+
     // Load custom luxury museum artwork assets
     this.assets = {};
     this._loadAsset("floor", "/static/assets/museum_floor.jpg");
@@ -38,6 +76,7 @@ class MuseumRenderer {
   }
 
   _loadAsset(key, url) {
+    if (typeof Image === "undefined") return;
     const img = new Image();
     img.src = url;
     img.onload = () => {
@@ -46,10 +85,332 @@ class MuseumRenderer {
   }
 
   _setupHiDPI() {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.canvas.width = Math.round(this.logicalW * dpr);
-    this.canvas.height = Math.round(this.logicalH * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const rect = typeof this.canvas.getBoundingClientRect === "function" ? this.canvas.getBoundingClientRect() : null;
+    const cssW = this.canvas.clientWidth || (rect && rect.width) || this.logicalW;
+    const cssH = this.canvas.clientHeight || (rect && rect.height) || this.logicalH;
+    this._cssW = cssW;
+    this._cssH = cssH;
+    this._updateCanvasSize(cssW, cssH);
+
+    if (!this._resizeObserver && typeof ResizeObserver === "function") {
+      this._resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const cr = entry.contentRect;
+          if (cr && cr.width > 0 && cr.height > 0) {
+            this._cssW = cr.width;
+            this._cssH = cr.height;
+            this._updateCanvasSize(cr.width, cr.height);
+          }
+        }
+      });
+      this._resizeObserver.observe(this.canvas);
+    }
+  }
+
+  _updateCanvasSize(cssW, cssH) {
+    if (!cssW || !cssH || cssW <= 0 || cssH <= 0) return;
+    const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (targetW <= 0 || targetH <= 0) return;
+    if (
+      this._backingW === targetW &&
+      this._backingH === targetH &&
+      this._dpr === dpr &&
+      this.canvas.width === targetW &&
+      this.canvas.height === targetH
+    ) {
+      return;
+    }
+    this._backingW = targetW;
+    this._backingH = targetH;
+    this._dpr = dpr;
+    this.canvas.width = targetW;
+    this.canvas.height = targetH;
+    this.ctx.setTransform(targetW / this.logicalW, 0, 0, targetH / this.logicalH, 0, 0);
+  }
+
+  _syncDpr() {
+    const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+    if (dpr !== this._dpr && this._cssW > 0 && this._cssH > 0) {
+      this._updateCanvasSize(this._cssW, this._cssH);
+    }
+  }
+
+  _computeFloorKey(state) {
+    const W = state.width || this.logicalW;
+    const H = state.height || this.logicalH;
+    const dx = state.diamond ? state.diamond[0] : 0;
+    const dy = state.diamond ? state.diamond[1] : 0;
+    return `${W},${H},${dx},${dy}`;
+  }
+
+  _computeObsKey(state) {
+    const W = state.width || this.logicalW;
+    const H = state.height || this.logicalH;
+    const obs = state.obstacles;
+    if (!obs || !obs.length) return `${W},${H}|`;
+    let key = `${W},${H}|`;
+    for (let i = 0; i < obs.length; i++) {
+      const o = obs[i];
+      key += `${o.x},${o.y},${o.w},${o.h},${o.kind};`;
+    }
+    return key;
+  }
+
+  pushState(state) {
+    if (!state) return;
+    const now = performance.now();
+    const entry = {
+      state,
+      t: now,
+      floorKey: this._computeFloorKey(state),
+      obsKey: this._computeObsKey(state),
+    };
+
+    if (typeof document !== "undefined" && document.hidden) {
+      this._tabWasHidden = true;
+      this._queue = [entry];
+      this._lastPushTime = null;
+    } else {
+      if (this._lastPushTime !== null) {
+        const interval = now - this._lastPushTime;
+        if (interval > 0 && interval <= 500) {
+          this._emaInterval = this._emaInterval === null ? interval : this._emaInterval * 0.8 + interval * 0.2;
+          this._targetDelay = Math.max(40, Math.min(200, 1.3 * this._emaInterval));
+        }
+      }
+      this._lastPushTime = now;
+      this._queue.push(entry);
+      while (this._queue.length > 8) {
+        this._queue.shift();
+      }
+    }
+
+    this.ingestEvents(state.events);
+  }
+
+  frame(nowMs) {
+    if (this._queue.length === 0) return;
+    const now = typeof nowMs === "number" ? nowMs : performance.now();
+    const rawDt = this._lastFrameTime === null ? 0 : now - this._lastFrameTime;
+    const dtMs = Math.max(0, Math.min(100, rawDt));
+    this._lastFrameTime = now;
+
+    this._syncDpr();
+
+    if (dtMs > 0) {
+      const k = 1 - Math.exp(-(dtMs / 1000) * 4);
+      this._delay = Math.max(40, Math.min(200, this._delay + (this._targetDelay - this._delay) * k));
+    }
+
+    const tickDelta = (dtMs / 1000) * 30;
+    this.frameTick += tickDelta;
+
+    const q = this._queue;
+    const playback = now - this._delay;
+    let drawState;
+    let floorKey;
+    let obsKey;
+
+    if (q.length === 1 || playback <= q[0].t) {
+      drawState = q[0].state;
+      floorKey = q[0].floorKey;
+      obsKey = q[0].obsKey;
+    } else if (playback >= q[q.length - 1].t) {
+      if (q.length > 1) q.splice(0, q.length - 1);
+      drawState = q[0].state;
+      floorKey = q[0].floorKey;
+      obsKey = q[0].obsKey;
+    } else {
+      let idx = 0;
+      for (let i = 0; i < q.length - 1; i++) {
+        if (q[i].t <= playback && playback <= q[i + 1].t) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx > 0) q.splice(0, idx);
+      const a = q[0];
+      const b = q[1];
+      if (!this._canInterpolate(a.state, b.state)) {
+        const useB = playback >= b.t;
+        const chosen = useB ? b : a;
+        drawState = chosen.state;
+        floorKey = chosen.floorKey;
+        obsKey = chosen.obsKey;
+      } else {
+        const span = b.t - a.t;
+        const alpha = span > 0 ? Math.max(0, Math.min(1, (playback - a.t) / span)) : 1;
+        drawState = alpha <= 0 ? a.state : this._interpolateState(a.state, b.state, alpha);
+        floorKey = a.floorKey;
+        obsKey = a.obsKey;
+      }
+    }
+
+    this._renderScene(drawState, tickDelta, floorKey, obsKey);
+  }
+
+  _canInterpolate(sA, sB) {
+    if (sA.episode !== sB.episode) return false;
+    if (sA.level_id !== sB.level_id) return false;
+    if ((sA.seed ?? null) !== (sB.seed ?? null)) return false;
+    if (typeof sA.step === "number" && typeof sB.step === "number" && sB.step < sA.step) return false;
+    return true;
+  }
+
+  _lerpAngle(a0, a1, t) {
+    const diff = Math.atan2(Math.sin(a1 - a0), Math.cos(a1 - a0));
+    return a0 + diff * t;
+  }
+
+  _interpolateState(sA, sB, t) {
+    const bAgentsById = new Map();
+    if (sB.agents) {
+      for (let i = 0; i < sB.agents.length; i++) {
+        bAgentsById.set(sB.agents[i].id, sB.agents[i]);
+      }
+    }
+    let focusedA = null;
+    let focusedB = null;
+    const agents = sA.agents
+      ? sA.agents.map((agA) => {
+          if (agA.focused && agA.alive) focusedA = agA;
+          if (!agA.alive) return agA;
+          const agB = bAgentsById.get(agA.id);
+          if (!agB) return agA;
+          const ix = agA.x + (agB.x - agA.x) * t;
+          const iy = agA.y + (agB.y - agA.y) * t;
+          const ifacing = this._lerpAngle(agA.facing, agB.facing, t);
+          const trail = agA.trail && agA.trail.length > 0 ? agA.trail.concat([[ix, iy]]) : agA.trail;
+          return { ...agA, x: ix, y: iy, facing: ifacing, trail };
+        })
+      : sA.agents;
+
+    if (focusedA && sB.agents) {
+      for (let i = 0; i < sB.agents.length; i++) {
+        const agB = sB.agents[i];
+        if (agB.focused) {
+          focusedB = agB;
+          break;
+        }
+      }
+    }
+
+    let focused_rays = sA.focused_rays;
+    if (
+      focusedA &&
+      focusedB &&
+      focusedA.id === focusedB.id &&
+      sA.focused_rays &&
+      sB.focused_rays &&
+      sA.focused_rays.length > 0 &&
+      sA.focused_rays.length === sB.focused_rays.length
+    ) {
+      focused_rays = sA.focused_rays.map((rA, i) => {
+        const rB = sB.focused_rays[i];
+        return {
+          ...rA,
+          x2: rA.x2 + (rB.x2 - rA.x2) * t,
+          y2: rA.y2 + (rB.y2 - rA.y2) * t,
+        };
+      });
+    }
+
+    const bGuardsById = new Map();
+    if (sB.guards) {
+      for (let i = 0; i < sB.guards.length; i++) {
+        const g = sB.guards[i];
+        bGuardsById.set(g.id != null ? g.id : i, g);
+      }
+    }
+    const guards = sA.guards
+      ? sA.guards.map((gA, i) => {
+          const gB = bGuardsById.get(gA.id != null ? gA.id : i);
+          if (!gB) return gA;
+          const cone =
+            gA.cone && gB.cone && gA.cone.length === gB.cone.length
+              ? gA.cone.map((pA, k) => {
+                  const pB = gB.cone[k];
+                  return [pA[0] + (pB[0] - pA[0]) * t, pA[1] + (pB[1] - pA[1]) * t];
+                })
+              : gA.cone;
+          return {
+            ...gA,
+            x: gA.x + (gB.x - gA.x) * t,
+            y: gA.y + (gB.y - gA.y) * t,
+            facing: this._lerpAngle(gA.facing, gB.facing, t),
+            cone,
+          };
+        })
+      : sA.guards;
+
+    const bCamsById = new Map();
+    if (sB.cameras) {
+      for (let i = 0; i < sB.cameras.length; i++) {
+        const c = sB.cameras[i];
+        bCamsById.set(c.id != null ? c.id : i, c);
+      }
+    }
+    const cameras = sA.cameras
+      ? sA.cameras.map((cA, i) => {
+          const cB = bCamsById.get(cA.id != null ? cA.id : i);
+          if (!cB) return cA;
+          const cone =
+            cA.cone && cB.cone && cA.cone.length === cB.cone.length
+              ? cA.cone.map((pA, k) => {
+                  const pB = cB.cone[k];
+                  return [pA[0] + (pB[0] - pA[0]) * t, pA[1] + (pB[1] - pA[1]) * t];
+                })
+              : cA.cone;
+          return {
+            ...cA,
+            facing: this._lerpAngle(cA.facing, cB.facing, t),
+            cone,
+          };
+        })
+      : sA.cameras;
+
+    let human = sA.human;
+    if (sA.human && sB.human && sA.human.alive) {
+      const hA = sA.human;
+      const hB = sB.human;
+      const hx = hA.x + (hB.x - hA.x) * t;
+      const hy = hA.y + (hB.y - hA.y) * t;
+      const hfacing = this._lerpAngle(hA.facing, hB.facing, t);
+      const htrail = hA.trail && hA.trail.length > 0 ? hA.trail.concat([[hx, hy]]) : hA.trail;
+      human = { ...hA, x: hx, y: hy, facing: hfacing, trail: htrail };
+    }
+
+    const bLasersById = new Map();
+    if (sB.lasers) {
+      for (let i = 0; i < sB.lasers.length; i++) {
+        const ls = sB.lasers[i];
+        bLasersById.set(ls.id != null ? ls.id : i, ls);
+      }
+    }
+    const lasers = sA.lasers
+      ? sA.lasers.map((lA, i) => {
+          const lB = bLasersById.get(lA.id != null ? lA.id : i);
+          if (!lB) return lA;
+          const pA = lA.phase || 0;
+          const pB = lB.phase || 0;
+          if (lA.active === lB.active && lA.warning === lB.warning && pB >= pA) {
+            return { ...lA, phase: pA + (pB - pA) * t };
+          }
+          return lA;
+        })
+      : sA.lasers;
+
+    return {
+      ...sA,
+      agents,
+      guards,
+      cameras,
+      human,
+      lasers,
+      focused_rays,
+    };
   }
 
   ingestEvents(events) {
@@ -59,7 +420,7 @@ class MuseumRenderer {
         const col = ev.cause === "laser" ? "#ff2a55" : ev.cause === "guard" ? "#f59e0b" : "#c084fc";
         this._spawnBurst(ev.x, ev.y, col, 18);
         this.pulseRings.push({ x: ev.x, y: ev.y, r: 4, maxR: 40, color: col, alpha: 0.95 });
-        const icon = ev.cause === "laser" ? "⚡ LÁSER" : ev.cause === "guard" ? "👁 GUARDIA" : "📹 CÁMARA";
+        const icon = ev.cause === "laser" ? "LÁSER" : ev.cause === "guard" ? "GUARDIA" : "CÁMARA";
         const label = ev.human ? "¡CAZADO!" : `${icon} -20`;
         this.floatTexts.push({ x: ev.x, y: ev.y - 12, text: label, color: col, life: 42, maxLife: 42 });
         this.alarmFlash = Math.min(1.0, this.alarmFlash + 0.35);
@@ -75,7 +436,7 @@ class MuseumRenderer {
         this._spawnBurst(ev.x, ev.y, "#10b981", 28);
         this._spawnBurst(ev.x, ev.y, "#f5c84b", 16);
         this.pulseRings.push({ x: ev.x, y: ev.y, r: 8, maxR: 68, color: "#34d399", alpha: 1.0 });
-        const txt = ev.human ? "🏆 ¡ESCAPASTE!" : "🏆 ¡ESCAPE +55!";
+        const txt = ev.human ? "¡ESCAPASTE!" : "¡ESCAPE +55!";
         this.floatTexts.push({ x: ev.x, y: ev.y - 16, text: txt, color: "#6ee7b7", life: 60, maxLife: 60 });
         this.celebrateFlash = Math.min(1.0, this.celebrateFlash + 0.55);
         this.audio?.playEscape();
@@ -98,17 +459,89 @@ class MuseumRenderer {
         size: 1.6 + Math.random() * 2.5,
       });
     }
+    if (this.particles.length > 250) {
+      this.particles.splice(0, this.particles.length - 250);
+    }
   }
 
-  render(state) {
+  _createOffscreenCanvas() {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      return document.createElement("canvas");
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(1, 1);
+    }
+    return null;
+  }
+
+  _drawCachedFloor(ctx, W, H, state, entryFloorKey) {
+    if (!this._floorCanvas) {
+      this._floorCanvas = this._createOffscreenCanvas();
+    }
+    if (!this._floorCanvas) {
+      this._drawMuseumFloor(ctx, W, H, state);
+      return;
+    }
+    const bw = this._backingW || Math.round(W * this._dpr);
+    const bh = this._backingH || Math.round(H * this._dpr);
+    const key = `${bw}x${bh}:${this._dpr}:${this.assets.floor ? 1 : 0}:${entryFloorKey}`;
+    if (this._floorKey !== key) {
+      if (this._floorCanvas.width !== bw) this._floorCanvas.width = bw;
+      if (this._floorCanvas.height !== bh) this._floorCanvas.height = bh;
+      const fctx = this._floorCanvas.getContext("2d");
+      fctx.setTransform(bw / this.logicalW, 0, 0, bh / this.logicalH, 0, 0);
+      fctx.clearRect(0, 0, W, H);
+      this._drawMuseumFloor(fctx, W, H, state);
+      this._floorKey = key;
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this._floorCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  _drawCachedObstacles(ctx, W, H, state, entryObsKey) {
+    if (!this._obstaclesCanvas) {
+      this._obstaclesCanvas = this._createOffscreenCanvas();
+    }
+    if (!this._obstaclesCanvas) {
+      for (const obs of state.obstacles) {
+        this._drawObstacle(ctx, obs);
+      }
+      return;
+    }
+    const bw = this._backingW || Math.round(W * this._dpr);
+    const bh = this._backingH || Math.round(H * this._dpr);
+    const obsAssets = (this.assets.display ? 1 : 0) | (this.assets.pillar ? 2 : 0);
+    const key = `${bw}x${bh}:${this._dpr}:${obsAssets}:${entryObsKey}`;
+    if (this._obsKey !== key) {
+      if (this._obstaclesCanvas.width !== bw) this._obstaclesCanvas.width = bw;
+      if (this._obstaclesCanvas.height !== bh) this._obstaclesCanvas.height = bh;
+      const octx = this._obstaclesCanvas.getContext("2d");
+      octx.setTransform(bw / this.logicalW, 0, 0, bh / this.logicalH, 0, 0);
+      octx.clearRect(0, 0, W, H);
+      for (const obs of state.obstacles) {
+        this._drawObstacle(octx, obs);
+      }
+      this._obsKey = key;
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this._obstaclesCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  _renderScene(state, tickDelta, floorKey, obsKey) {
     if (!state) return;
-    this.frameTick++;
     const ctx = this.ctx;
     const W = state.width || 900;
     const H = state.height || 560;
+    const bw = this._backingW || Math.round(this.logicalW * this._dpr);
+    const bh = this._backingH || Math.round(this.logicalH * this._dpr);
+    ctx.setTransform(bw / this.logicalW, 0, 0, bh / this.logicalH, 0, 0);
 
-    // 1. Luxury Midnight Marble Floor Texture + Architectural Lighting
-    this._drawMuseumFloor(ctx, W, H, state);
+    // 1. Luxury Midnight Marble Floor Texture + Architectural Lighting (cached)
+    this._drawCachedFloor(ctx, W, H, state, floorKey);
 
     // 2. Royal Carpet Accent & Tactical Zones (Spawn, Extraction, Diamond Vault)
     const anyCarrying = (state.diamond_carriers || 0) > 0 || (state.human && state.human.has_diamond);
@@ -165,10 +598,8 @@ class MuseumRenderer {
       this._drawLaser(ctx, ls);
     }
 
-    // 6. Display Cases & Carved Marble Pillars (with custom art textures!)
-    for (const obs of state.obstacles) {
-      this._drawObstacle(ctx, obs);
-    }
+    // 6. Display Cases & Carved Marble Pillars (with custom art textures, cached!)
+    this._drawCachedObstacles(ctx, W, H, state, obsKey);
 
     // 7. Guards & Security Cameras
     for (const g of state.guards) {
@@ -221,10 +652,10 @@ class MuseumRenderer {
     }
 
     // 12. Particle FX, Pulse Rings, Floating Score Popups
-    this._updateAndDrawFX(ctx);
+    this._updateAndDrawFX(ctx, tickDelta);
 
     // 13. Ambient Museum Vignette & Dynamic Alarm/Celebration Edge Glow
-    this._drawAmbientOverlay(ctx, W, H);
+    this._drawAmbientOverlay(ctx, W, H, tickDelta);
 
     // 14. Live Map Editor Ghost Preview
     if (this.editorTool !== "none" && this.hoverPos) {
@@ -465,7 +896,7 @@ class MuseumRenderer {
 
   _drawBadge(ctx, x, y, text, bg, color) {
     ctx.save();
-    ctx.font = "700 9px 'JetBrains Mono', monospace";
+    ctx.font = "700 11px 'Barlow Condensed', sans-serif";
     const tw = ctx.measureText(text).width + 10;
     ctx.fillStyle = bg;
     ctx.beginPath();
@@ -712,7 +1143,7 @@ class MuseumRenderer {
       ctx.fillStyle = "#ff2a55";
       ctx.shadowColor = "#ff2a55";
       ctx.shadowBlur = 10;
-      ctx.font = "700 16px 'Space Grotesk', sans-serif";
+      ctx.font = "700 18px 'Barlow Condensed', sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("!", g.x, g.y - 16);
       ctx.restore();
@@ -896,7 +1327,7 @@ class MuseumRenderer {
       ctx.restore();
     } else if (a.focused) {
       ctx.save();
-      ctx.font = "700 8.5px 'JetBrains Mono', monospace";
+      ctx.font = "700 10.5px 'Barlow Condensed', sans-serif";
       ctx.fillStyle = "#7dd3fc";
       ctx.textAlign = "center";
       ctx.fillText(a.action === 0 ? "LÍDER · SIGILO" : "LÍDER IA", a.x, a.y - 21);
@@ -945,12 +1376,12 @@ class MuseumRenderer {
     ctx.restore();
   }
 
-  _updateAndDrawFX(ctx) {
+  _updateAndDrawFX(ctx, tickDelta = 1) {
     // Pulse rings
     for (let i = this.pulseRings.length - 1; i >= 0; i--) {
       const r = this.pulseRings[i];
-      r.r += 2.3;
-      r.alpha *= 0.88;
+      r.r += 2.3 * tickDelta;
+      r.alpha *= Math.pow(0.88, tickDelta);
       if (r.r >= r.maxR || r.alpha < 0.04) {
         this.pulseRings.splice(i, 1);
         continue;
@@ -966,13 +1397,14 @@ class MuseumRenderer {
     }
 
     // Particles
+    const pDecay = Math.pow(0.92, tickDelta);
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
-      p.x += p.vx;
-      p.y += p.vy;
-      p.vx *= 0.92;
-      p.vy *= 0.92;
-      p.life--;
+      p.x += p.vx * tickDelta;
+      p.y += p.vy * tickDelta;
+      p.vx *= pDecay;
+      p.vy *= pDecay;
+      p.life -= tickDelta;
       if (p.life <= 0) {
         this.particles.splice(i, 1);
         continue;
@@ -980,8 +1412,6 @@ class MuseumRenderer {
       ctx.save();
       ctx.globalAlpha = p.life / p.maxLife;
       ctx.fillStyle = p.color;
-      ctx.shadowColor = p.color;
-      ctx.shadowBlur = 5;
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
       ctx.fill();
@@ -991,15 +1421,15 @@ class MuseumRenderer {
     // Floating event badges
     for (let i = this.floatTexts.length - 1; i >= 0; i--) {
       const ft = this.floatTexts[i];
-      ft.y -= 0.72;
-      ft.life--;
+      ft.y -= 0.72 * tickDelta;
+      ft.life -= tickDelta;
       if (ft.life <= 0) {
         this.floatTexts.splice(i, 1);
         continue;
       }
       ctx.save();
       ctx.globalAlpha = Math.min(1, (ft.life / ft.maxLife) * 1.45);
-      ctx.font = "700 11px 'JetBrains Mono', monospace";
+      ctx.font = "700 13px 'Barlow Condensed', sans-serif";
       const tw = ctx.measureText(ft.text).width + 10;
       ctx.fillStyle = "rgba(5, 9, 18, 0.85)";
       ctx.beginPath();
@@ -1013,12 +1443,17 @@ class MuseumRenderer {
     }
   }
 
-  _drawAmbientOverlay(ctx, W, H) {
-    // Cinematic museum edge vignette
-    const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.34, W / 2, H / 2, W * 0.62);
-    vig.addColorStop(0, "rgba(0,0,0,0)");
-    vig.addColorStop(1, "rgba(2, 5, 12, 0.42)");
-    ctx.fillStyle = vig;
+  _drawAmbientOverlay(ctx, W, H, tickDelta = 1) {
+    // Cinematic museum edge vignette (cached)
+    const vKey = `${W}x${H}:${this._backingW}x${this._backingH}`;
+    if (!this._vignetteGrad || this._vignetteKey !== vKey) {
+      const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.34, W / 2, H / 2, W * 0.62);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(2, 5, 12, 0.42)");
+      this._vignetteGrad = vig;
+      this._vignetteKey = vKey;
+    }
+    ctx.fillStyle = this._vignetteGrad;
     ctx.fillRect(0, 0, W, H);
 
     // Subtle crimson alarm strobe on detection
@@ -1028,7 +1463,7 @@ class MuseumRenderer {
       ctx.lineWidth = 10;
       ctx.strokeRect(5, 5, W - 10, H - 10);
       ctx.restore();
-      this.alarmFlash *= 0.86;
+      this.alarmFlash *= Math.pow(0.86, tickDelta);
     }
 
     // Subtle emerald-gold shimmer on diamond/escape
@@ -1038,7 +1473,7 @@ class MuseumRenderer {
       ctx.lineWidth = 8;
       ctx.strokeRect(4, 4, W - 8, H - 8);
       ctx.restore();
-      this.celebrateFlash *= 0.88;
+      this.celebrateFlash *= Math.pow(0.88, tickDelta);
     }
   }
 
@@ -1086,4 +1521,6 @@ class MuseumRenderer {
   }
 }
 
-window.MuseumRenderer = MuseumRenderer;
+if (typeof window !== "undefined") {
+  window.MuseumRenderer = MuseumRenderer;
+}
