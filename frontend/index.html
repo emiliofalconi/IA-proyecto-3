@@ -30,6 +30,7 @@
           <button class="lvl-btn" data-level="3" type="button" role="tab" aria-selected="false">Nivel 3 · Experto</button>
           <button class="lvl-btn lvl-gen-btn" id="btn-gen-world" data-level="0" type="button" aria-expanded="false" aria-controls="gen-world-popover">Generar mundo</button>
         </div>
+        <button id="btn-varied-maps" class="chip" type="button" aria-pressed="false" title="Cambia a un mapa aleatorio al terminar cada ronda">Mapas variados</button>
 
         <div id="gen-world-popover" class="gen-popover hidden" role="dialog" aria-labelledby="gen-popover-title">
           <h3 id="gen-popover-title" class="gen-popover-title">Insertar semilla</h3>
@@ -222,7 +223,7 @@
           <div class="metric-cell">
             <span class="metric-label">Pérdida</span>
             <strong class="metric-val cyan" id="kpi-loss">0.000</strong>
-            <span class="metric-sub" id="kpi-buffer">0.0k / 75k exp.</span>
+            <span class="metric-sub" id="kpi-buffer">0.0k / 300k exp.</span>
           </div>
           <div class="metric-strip">
             <span class="metric-label">Velocidad de simulación</span>
@@ -250,7 +251,7 @@
               <div class="brain-canvas-box">
                 <canvas id="net-canvas"></canvas>
               </div>
-              <div class="sub-caption">Dueling: 32 → 128 → 128 → 9</div>
+              <div class="sub-caption">Dueling: 40 → 128 → 128 → V + A → 9</div>
             </div>
           </div>
         </section>
@@ -358,11 +359,12 @@
 
         <div class="guide-grid">
           <div class="guide-box">
-            <h4>1. Espacio de estados (S — 32 variables)</h4>
+            <h4>1. Espacio de estados (S — 40 variables)</h4>
             <ul>
-              <li><strong>Objetivo y proximidad (6):</strong> flujo geodésico (BFS) hacia el diamante o salida, distancia normalizada, bandera <code>tiene_diamante</code> y cercanía al láser o vigilante más próximo (invariante a la traslación).</li>
-              <li><strong>Sensores LIDAR 8-dir (16):</strong> 8 distancias a paredes y pilares más 8 intensidades de peligro (láser activo, advertencia, conos de visión).</li>
-              <li><strong>Temporización y amenazas (10):</strong> vector relativo, estado y fase del láser más cercano; posición y orientación del guardia o cámara más cercano; alerta inminente y tiempo restante.</li>
+              <li><strong>Navegación (6):</strong> flujo geodésico (BFS) hacia el diamante o salida, distancia normalizada, bandera <code>tiene_diamante</code> y cercanía al láser o vigilante más próximo (invariante a la traslación).</li>
+              <li><strong>Sensores LIDAR 8-dir (16):</strong> 8 direcciones × 2 lecturas: 8 distancias a paredes y pilares más 8 intensidades de peligro (láser activo, advertencia, conos de visión).</li>
+              <li><strong>Amenazas cercanas y tiempo (10):</strong> vector relativo, estado y fase del láser más cercano; posición y orientación del guardia o cámara más cercano; alerta inminente y tiempo restante.</li>
+              <li><strong>Segundo láser y vigilante más cercano (8):</strong> vector relativo, estado y fase del segundo láser más cercano; posición y orientación del segundo guardia o cámara más cercano.</li>
             </ul>
           </div>
 
@@ -372,7 +374,7 @@
 
             <h4 class="guide-h4-spaced">3. Función de recompensa (R)</h4>
             <table class="reward-table">
-              <tr><td>Avance geodésico hacia meta</td><td class="pos">+0.08 × Δdist</td></tr>
+              <tr><td>Avance geodésico hacia meta</td><td class="pos">+0.085 × Δdist</td></tr>
               <tr><td>Robar el diamante</td><td class="pos">+28.0</td></tr>
               <tr><td>Escape limpio en extracción</td><td class="pos">+55.0</td></tr>
               <tr><td>Eliminado (láser / guardia / cámara)</td><td class="neg">-20.0</td></tr>
@@ -386,7 +388,7 @@
           <p>
             La red separa el valor intrínseco del estado <strong>V(s)</strong> de la ventaja relativa de cada acción <strong>A(s, a)</strong>:
             <code>Q(s, a) = V(s) + (A(s, a) - promedio(A(s, ·)))</code>.
-            Para evitar sobreestimación, el objetivo Bellman usa <strong>Double DQN</strong> con actualizaciones suaves Polyak (<code>τ = 0.006</code>), <code>γ = 0.985</code>, memoria de repetición (75,000 experiencias) y aleatorización de fases iniciales (<em>Domain Randomization</em>) para que aprenda sigilo reactivo real.
+            Para evitar sobreestimación, el objetivo Bellman usa <strong>Double DQN</strong> con actualizaciones suaves Polyak (<code>τ = 0.006</code>), <code>γ = 0.985</code>, retornos n-step (<code>n = 3</code>), memoria de repetición (300,000 experiencias) y aleatorización de fases iniciales (<em>Domain Randomization</em>) para que aprenda sigilo reactivo real.
           </p>
         </div>
 

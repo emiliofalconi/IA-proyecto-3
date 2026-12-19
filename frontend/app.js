@@ -74,6 +74,7 @@
   const elInputModelName = $("input-model-name");
   const elGenPopover = $("gen-world-popover");
   const elGenBtn = $("btn-gen-world");
+  const elBtnVariedMaps = $("btn-varied-maps");
   const elGuideModal = $("guide-modal");
 
   const levelBtns = Array.from(document.querySelectorAll(".lvl-btn"));
@@ -193,6 +194,8 @@
     evalUntil: 0,
     human: null,
     humanUntil: 0,
+    variedMaps: null,
+    variedMapsUntil: 0,
     burstPending: false,
     burstUntil: 0,
   };
@@ -511,6 +514,12 @@
     const burstRunning = Boolean(c.burst_running) || (optimistic.burstPending && nowMs < optimistic.burstUntil);
     if (c.burst_running) optimistic.burstPending = false;
 
+    const variedMaps =
+      optimistic.variedMaps !== null && nowMs < optimistic.variedMapsUntil
+        ? optimistic.variedMaps
+        : Boolean(c.varied_maps);
+    if (Boolean(c.varied_maps) === optimistic.variedMaps) optimistic.variedMaps = null;
+
     // Header & Level info
     setText(
       elModelArch,
@@ -522,6 +531,7 @@
     for (const btn of levelBtns) {
       setTabSelected(btn, Number(btn.dataset.level) === r.level_id);
     }
+    setPressed(elBtnVariedMaps, variedMaps);
     if (
       r.level_id === 0 &&
       r.seed !== null &&
@@ -620,7 +630,8 @@
     setText(elKpiEpisode, r.episode);
     setText(elKpiTrainSteps, `${a.train_steps.toLocaleString()} pasos grad.`);
     setText(elKpiBestEscape, `${t.best_escape_rate}%`);
-    setText(elKpiTotalEscapes, `${t.escapes} escapes · ${t.diamonds} diam.`);
+    const winSuffix = t.best_window != null ? ` · 10r ${t.best_window}%` : "";
+    setText(elKpiTotalEscapes, `${t.escapes} escapes · ${t.diamonds} diam.${winSuffix}`);
     setText(elKpiEpsilon, evalMode ? "0.00 (Demo)" : a.epsilon.toFixed(3));
     setScaleX(elEpsBar, evalMode ? 0 : a.epsilon);
     setText(elKpiLoss, a.loss.toFixed(3));
@@ -835,6 +846,18 @@
   });
 
   $("btn-generate-map").addEventListener("click", submitProceduralSeed);
+  elBtnVariedMaps.addEventListener("click", () => {
+    const cur =
+      optimistic.variedMaps !== null && performance.now() < optimistic.variedMapsUntil
+        ? optimistic.variedMaps
+        : Boolean(latestState?.control?.varied_maps);
+    const next = !cur;
+    optimistic.variedMaps = next;
+    optimistic.variedMapsUntil = performance.now() + 450;
+    panelDirty = true;
+    forcePanelNow = true;
+    send({ cmd: "varied_maps", value: next });
+  });
   elInputSeed.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();

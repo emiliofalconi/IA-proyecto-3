@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Set
+from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Set
 
 import numpy as np
 from starlette.applications import Starlette
@@ -39,6 +41,8 @@ class SimulationController:
 
         self.paused: bool = False
         self.speed: str = "1x"  # "1x" | "3x" | "10x" | "max"
+        self.varied_maps: bool = False
+        self._map_rng: random.Random = random.Random()
         self.history: List[Dict[str, Any]] = []
         self.clients: Set[WebSocket] = set()
 
@@ -57,6 +61,26 @@ class SimulationController:
         self.total_escapes: int = 0
         self.total_eliminations: int = 0
         self.best_escape_rate: float = 0.0
+        self._escape_window: Deque[float] = deque(maxlen=10)
+        self.best_window: Optional[float] = None
+
+    def _reset_best_window(self) -> None:
+        self._escape_window.clear()
+        self.best_window = None
+
+    def _build_save_extra(self) -> Dict[str, Any]:
+        return {
+            "level_id": self.env.level_id,
+            "seed": self.env.seed,
+            "episode": self.env.episode,
+            "history": self.history[-200:],
+            "totals": {
+                "diamonds": self.total_diamonds,
+                "escapes": self.total_escapes,
+                "eliminations": self.total_eliminations,
+                "best_escape_rate": self.best_escape_rate,
+            },
+        }
 
     def list_models(self) -> List[Dict[str, Any]]:
         items = []
@@ -111,8 +135,23 @@ class SimulationController:
             if len(self.history) > 350:
                 self.history.pop(0)
 
+            if not self.agent.eval_mode:
+                self._escape_window.append(float(info.get("escape_rate", 0.0)))
+                if len(self._escape_window) == self._escape_window.maxlen:
+                    win_mean = sum(self._escape_window) / len(self._escape_window)
+                    if win_mean > 0.0 and (self.best_window is None or win_mean > self.best_window):
+                        self.best_window = win_mean
+                        self.agent.save(
+                            str(MODELS_DIR / "mejor_sesion.pt"),
+                            extra=self._build_save_extra(),
+                        )
+
             step_events = list(self.env.events)
-            self.obs = self.env.reset()
+            if self.varied_maps:
+                self.env.load_random_map(self._map_rng)
+                self.obs = self.env.get_observations()
+            else:
+                self.obs = self.env.reset()
             self.env.events = step_events
             return record
 
@@ -139,6 +178,7 @@ class SimulationController:
             "control": {
                 "paused": self.paused,
                 "speed": self.speed,
+                "varied_maps": self.varied_maps,
                 "human_enabled": self.env.human_enabled,
                 "burst_running": self._burst_running,
                 "burst_done": self._burst_done,
@@ -150,6 +190,7 @@ class SimulationController:
                 "escapes": self.total_escapes,
                 "eliminations": self.total_eliminations,
                 "best_escape_rate": round(self.best_escape_rate, 1),
+                "best_window": round(self.best_window, 1) if self.best_window is not None else None,
             },
             "models": self.list_models(),
         }
@@ -189,6 +230,9 @@ class SimulationController:
             elif cmd == "set_level":
                 lvl = int(data.get("level", 1))
                 changed = (self.env.level_id != lvl) or (self.env.seed is not None)
+                self.varied_maps = False
+                self._reset_best_window()
+                self.agent.clear_pending()
                 self.env.load_level(lvl)
                 if changed and not self.agent.eval_mode:
                     self.agent.on_map_changed()
@@ -202,17 +246,31 @@ class SimulationController:
                     toast = "Semilla inválida: ingresa un número entero"
                 else:
                     changed = (self.env.level_id != 0) or (self.env.seed != seed_val)
+                    self.varied_maps = False
+                    self._reset_best_window()
+                    self.agent.clear_pending()
                     self.env.load_procedural(seed_val)
                     if changed and not self.agent.eval_mode:
                         self.agent.on_map_changed()
                     self.obs = self.env.get_observations(record_focused_rays=True)
                     toast = f"Mapa procedural generado (Semilla: {seed_val})"
+            elif cmd == "varied_maps":
+                self.varied_maps = bool(data.get("value", not self.varied_maps))
+                self._reset_best_window()
+                self.agent.clear_pending()
+                toast = (
+                    "Modo Mapas variados activado (mapa aleatorio en cada ronda)"
+                    if self.varied_maps
+                    else "Modo Mapas variados desactivado"
+                )
             elif cmd == "set_squad":
                 n = int(data.get("count", 12))
+                self.agent.clear_pending()
                 self.env.set_num_agents(n)
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = f"Escuadrón ajustado a {self.env.num_agents} agentes"
             elif cmd == "eval_mode":
+                self.agent.clear_pending()
                 self.agent.eval_mode = bool(data.get("value", False))
                 toast = (
                     "Modo Demostración (ε = 0, sin explorar)"
@@ -233,6 +291,7 @@ class SimulationController:
                 self.env.human_action = max(0, min(8, int(data.get("action", 0))))
                 return
             elif cmd == "reset_wave":
+                self.agent.clear_pending()
                 self.obs = self.env.reset()
             elif cmd == "reset_brain":
                 self.agent.reset_brain()
@@ -243,24 +302,34 @@ class SimulationController:
                 self.total_escapes = 0
                 self.total_eliminations = 0
                 self.best_escape_rate = 0.0
+                self._reset_best_window()
                 self.obs = self.env.reset()
                 include_history = True
                 toast = "Red neuronal reiniciada desde cero"
             elif cmd == "editor_add_pillar":
                 ok = self.env.add_pillar(float(data["x"]), float(data["y"]))
+                if ok:
+                    self._reset_best_window()
                 toast = "Pilar táctico añadido (geodésico recalculado)" if ok else "No se puede bloquear entrada, diamante o salida"
             elif cmd == "editor_add_laser":
                 ok = self.env.add_laser(
                     float(data["x1"]), float(data["y1"]), float(data["x2"]), float(data["y2"])
                 )
+                if ok:
+                    self._reset_best_window()
                 toast = "Barrera láser añadida en vivo" if ok else "Arrastra más lejos para trazar un láser"
             elif cmd == "editor_add_camera":
                 self.env.add_camera(float(data["x"]), float(data["y"]))
+                self._reset_best_window()
                 toast = "Cámara de vigilancia instalada"
             elif cmd == "editor_remove":
                 ok = self.env.remove_near(float(data["x"]), float(data["y"]))
+                if ok:
+                    self._reset_best_window()
                 toast = "Elemento eliminado del plano" if ok else "Haz clic cerca de un pilar, láser o cámara"
             elif cmd == "editor_reset_map":
+                self.agent.clear_pending()
+                self._reset_best_window()
                 self.env.reset_map_edits()
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = "Plano del museo restaurado"
@@ -269,52 +338,46 @@ class SimulationController:
                 safe = "".join(ch for ch in raw_name if ch.isalnum() or ch in ("-", "_")) or "heist_model"
                 filename = safe if safe.endswith(".pt") else f"{safe}.pt"
                 path = MODELS_DIR / filename
-                self.agent.save(
-                    str(path),
-                    extra={
-                        "level_id": self.env.level_id,
-                        "seed": self.env.seed,
-                        "episode": self.env.episode,
-                        "history": self.history[-200:],
-                        "totals": {
-                            "diamonds": self.total_diamonds,
-                            "escapes": self.total_escapes,
-                            "eliminations": self.total_eliminations,
-                            "best_escape_rate": self.best_escape_rate,
-                        },
-                    },
-                )
+                self.agent.save(str(path), extra=self._build_save_extra())
                 toast = f"Modelo guardado: {filename}"
             elif cmd == "load_model":
                 filename = Path(str(data.get("name", ""))).name
                 path = MODELS_DIR / filename
                 if path.exists():
-                    extra = self.agent.load(str(path))
-                    lvl = int(extra.get("level_id", self.env.level_id))
-                    saved_seed = extra.get("seed")
-                    if lvl == 0 and saved_seed is not None:
-                        self.env.load_procedural(int(saved_seed))
-                        lvl_label = f"Semilla #{int(saved_seed)}"
+                    try:
+                        extra = self.agent.load(str(path))
+                    except (ValueError, RuntimeError, KeyError) as exc:
+                        detail = str(exc) if isinstance(exc, ValueError) else "arquitectura o formato incompatible"
+                        toast = f"No se pudo cargar {filename}: {detail}"
                     else:
-                        if lvl != self.env.level_id:
-                            self.env.load_level(lvl)
-                        lvl_label = f"Nivel {lvl}"
-                    self.env.episode = int(extra.get("episode", self.agent.episodes_trained))
-                    if "history" in extra and isinstance(extra["history"], list):
-                        self.history = list(extra["history"])
-                    totals = extra.get("totals", {})
-                    self.total_diamonds = int(totals.get("diamonds", self.total_diamonds))
-                    self.total_escapes = int(totals.get("escapes", self.total_escapes))
-                    self.total_eliminations = int(totals.get("eliminations", self.total_eliminations))
-                    self.best_escape_rate = float(totals.get("best_escape_rate", self.best_escape_rate))
-                    self.obs = self.env.reset()
-                    include_history = True
-                    toast = f"Modelo cargado: {filename} ({lvl_label})"
+                        self.varied_maps = False
+                        self._reset_best_window()
+                        lvl = int(extra.get("level_id", self.env.level_id))
+                        saved_seed = extra.get("seed")
+                        if lvl == 0 and saved_seed is not None:
+                            self.env.load_procedural(int(saved_seed))
+                            lvl_label = f"Semilla #{int(saved_seed)}"
+                        else:
+                            if lvl != self.env.level_id:
+                                self.env.load_level(lvl)
+                            lvl_label = f"Nivel {lvl}"
+                        self.env.episode = int(extra.get("episode", self.agent.episodes_trained))
+                        if "history" in extra and isinstance(extra["history"], list):
+                            self.history = list(extra["history"])
+                        totals = extra.get("totals", {})
+                        self.total_diamonds = int(totals.get("diamonds", self.total_diamonds))
+                        self.total_escapes = int(totals.get("escapes", self.total_escapes))
+                        self.total_eliminations = int(totals.get("eliminations", self.total_eliminations))
+                        self.best_escape_rate = float(totals.get("best_escape_rate", self.best_escape_rate))
+                        self.obs = self.env.reset()
+                        include_history = True
+                        toast = f"Modelo cargado: {filename} ({lvl_label})"
                 else:
                     toast = f"No se encontró el archivo {filename}"
             elif cmd == "train_burst":
                 if not self._burst_running:
                     episodes = max(5, min(200, int(data.get("episodes", 40))))
+                    self.agent.clear_pending()
                     self._burst_running = True
                     self._burst_target = episodes
                     self._burst_done = 0

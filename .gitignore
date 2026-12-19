@@ -14,3 +14,6 @@ env/
 .DS_Store
 Thumbs.db
 *.log
+
+# Auto-saved session best model
+models/mejor_sesion.pt
