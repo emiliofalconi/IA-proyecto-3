@@ -20,9 +20,25 @@ Opcionalmente puedes elegir otro puerto:
 python3 run.py --port 8080
 ```
 
-### Entrenamiento rápido por consola (opcional)
+### Entrenamiento y pruebas por consola (opcional)
 ```powershell
-python3 -m backend.train_benchmark --level 1 --episodes 120
+# Entrenar en un nivel fijo
+python -m backend.train_benchmark --level 1 --episodes 120
+
+# Entrenar con mapas variados (niveles 1-3 + procedurales)
+python -m backend.train_benchmark --varied-maps --episodes 120
+
+# Evaluar línea base aleatoria
+python -m backend.train_benchmark --random-baseline
+```
+El script valida periódicamente cada `--eval-every` episodios (`15` por defecto, a partir del episodio `30`), guarda el mejor checkpoint en `models/` y evalúa al finalizar sobre los 3 niveles y mapas procedurales no vistos (semillas procedurales: `1–100000` entrenamiento, `800001–800008` validación, `900001–900020` prueba).
+
+Suite de pruebas unitarias y de integración:
+```powershell
+python -m backend.test_dqn
+python -m backend.test_env
+python -m backend.test_slices
+python -m backend.test_train
 ```
 
 ---
@@ -33,11 +49,16 @@ python3 -m backend.train_benchmark --level 1 --episodes 120
 ├── run.py                      # Lanzador principal (Uvicorn + apertura de navegador)
 ├── iniciar.bat                 # Acceso directo de un clic para Windows
 ├── backend/
-│   ├── maps.py                 # 3 niveles, raycasting 2D, oclusión y campo geodésico BFS
-│   ├── env.py                  # Entorno paralelo de sigilo (estados, física, recompensas)
-│   ├── dqn.py                  # Agente Double Dueling DQN en PyTorch + Replay Buffer
+│   ├── __init__.py             # Inicialización del paquete backend
+│   ├── maps.py                 # 3 niveles, mapas procedurales, raycasting 2D, oclusión y campo geodésico BFS
+│   ├── env.py                  # Entorno paralelo de sigilo (32 características, física, recompensas)
+│   ├── dqn.py                  # Agente Double Dueling DQN en PyTorch + Replay Buffer priorizado
 │   ├── server.py               # Servidor Starlette + WebSocket en tiempo real
-│   └── train_benchmark.py      # Script CLI de entrenamiento y evaluación greedy
+│   ├── train_benchmark.py      # Script CLI de entrenamiento, validación y evaluación en mapas no vistos
+│   ├── test_dqn.py             # Pruebas de ReplayBuffer y DoubleDuelingDQNAgent
+│   ├── test_env.py             # Pruebas del entorno y observación de 32 características
+│   ├── test_slices.py          # Pruebas de cortes de simulación con presupuesto de tiempo
+│   └── test_train.py           # Pruebas del flujo CLI de entrenamiento y evaluación
 ├── frontend/
 │   ├── index.html              # Interfaz de centro de comando y guía de exposición
 │   ├── styles.css              # Estilo táctico oscuro de planos de museo
@@ -55,8 +76,8 @@ python3 -m backend.train_benchmark --level 1 --episodes 120
 ### 1. Espacio de Estados ($S \in \mathbb{R}^{32}$)
 Cada agente recibe un vector Markoviano normalizado de **32 características**:
 - **Navegación hacia objetivo (6):** vector unitario de flujo geodésico hacia el Diamante (o hacia la Extracción tras robarlo), distancia normalizada, bandera `tiene_diamante` y proximidades normalizadas al láser y vigilante más cercanos (representación invariante a la traslación + *Domain Randomization* en fases iniciales para generalizar a cualquier mapa o edición en vivo).
-- **Sensores LIDAR en 8 direcciones (16):** 8 distancias a paredes/pilares y 8 lecturas de intensidad de peligro (láser activo, fase de advertencia, conos de guardias y cámaras).
-- **Temporización de amenazas (10):** posición relativa, estado (`activo / advertencia / apagado`) y fase del láser más cercano; posición relativa y orientación del guardia/cámara más cercano; bandera de peligro inminente y tiempo restante del episodio.
+- **Sensores LIDAR en 8 direcciones × 2 lecturas (16):** 8 distancias a paredes/pilares y 8 lecturas de intensidad de peligro (láser activo, fase de advertencia, conos de guardias y cámaras).
+- **Amenazas más cercanas y tiempo (10):** posición relativa, estado (`activo / advertencia / apagado`) y fase del láser más cercano (4); posición relativa y orientación del guardia/cámara más cercano (4); bandera de peligro inminente y tiempo restante del episodio (2).
 
 ### 2. Espacio de Acciones ($A$, 9 discretas)
 - `0`: **WAIT / ESPERAR** (clave para el sigilo: permite detenerse detrás de pilares o esperar a que un láser se apague).
@@ -65,25 +86,58 @@ Cada agente recibe un vector Markoviano normalizado de **32 características**:
 ### 3. Función de Recompensa ($R$)
 | Evento | Recompensa |
 |---|---:|
-| Acercarse geodésicamente al objetivo actual | `+0.08 × Δdist` |
-| Alejarse del objetivo actual | `-0.095 × |Δdist|` |
+| Acercarse geodésicamente al objetivo actual | `+0.085 × Δdist` |
+| Alejarse del objetivo actual (progreso simétrico) | `-0.085 × |Δdist|` |
+| Proximidad a peligro (láser activo/advertencia o cono de visión) | `-0.02` (`WAIT`) / `-0.08` (movimiento) |
 | Robar el Diamante ◆ | `+28.0` |
 | Completar el escape en la Zona de Extracción ✓ | `+55.0` |
-| Eliminado por láser, guardia o cámara ✕ | `-20.0` |
+| Eliminado por láser, guardia o cámara ✕ | `-40.0` |
 | Penalización por paso / roce con muro | `-0.025` / `-0.08` |
 
 ### 4. Algoritmo: Double Dueling DQN (PyTorch)
-- **Arquitectura Dueling:** `Linear(32→128) → LayerNorm → ReLU → Linear(128→128) → LayerNorm → ReLU`, dividido en dos ramas: Valor del Estado $V(s)$ y Ventaja $A(s,a)$, combinados como:
+- **Arquitectura Dueling:** `Linear(32→128) → LayerNorm → ReLU → Linear(128→128) → LayerNorm → ReLU`, dividido en dos ramas: Valor del Estado $V(s)$ (`Linear(128→64) → ReLU → Linear(64→1)`) y Ventaja $A(s,a)$ (`Linear(128→64) → ReLU → Linear(64→9)`), combinados como:
   $$Q(s, a) = V(s) + \left(A(s, a) - \frac{1}{|A|}\sum_{a'} A(s, a')\right)$$
-- **Double DQN:** la red online selecciona la mejor acción siguiente $a^* = \arg\max_{a'} Q_{\text{online}}(s', a')$ y la red objetivo evalúa $Q_{\text{target}}(s', a^*)$, reduciendo la sobreestimación de valores $Q$.
-- **Exploración diversificada estilo Ape-X:** los agentes paralelos comparten la misma red y la misma memoria de repetición (75,000 transiciones), pero operan con distintos niveles de exploración $\varepsilon$ alrededor del valor global, acelerando el descubrimiento de rutas exitosas.
-- **Actualizaciones suaves Polyak:** $\theta_{\text{target}} \leftarrow (1 - \tau)\theta_{\text{target}} + \tau \theta_{\text{online}}$ con $\tau = 0.008$, $\gamma = 0.985$ y pérdida Huber (`SmoothL1Loss`).
+- **Double DQN + retornos $n$-step ($n = 3$):** la red online selecciona la mejor acción futura $a^* = \arg\max_{a'} Q_{\text{online}}(s_{t+n}, a')$ y la red objetivo evalúa el retorno descontado de 3 pasos:
+  $$y_t = \sum_{k=0}^{n-1} \gamma^k r_{t+k} + \gamma^n (1 - d)\, Q_{\text{target}}(s_{t+n}, a^*)$$
+- **Replay Priorizado y exploración estilo Ape-X:** los agentes paralelos comparten la misma red y un *Prioritized Experience Replay* de **300,000** transiciones ($\alpha = 0.6$, $\beta$ de $0.4$ a $1.0$ en $30{,}000$ pasos), operando con distintos niveles de exploración alrededor de $\varepsilon$ global (decaimiento exponencial $\varepsilon \leftarrow \max(0.05,\, 0.972 \cdot \varepsilon)$ desde $0.95$).
+- **Actualizaciones suaves Polyak:** $\theta_{\text{target}} \leftarrow (1 - \tau)\theta_{\text{target}} + \tau \theta_{\text{online}}$ con $\tau = 0.006$, $\gamma = 0.985$ y pérdida Huber (`SmoothL1Loss`) ponderada por importancia.
+
+---
+
+## Resultados
+Porcentaje de escapes en la prueba final (15 rondas × 12 agentes por nivel; 20 mapas procedurales nunca vistos × 2 rondas), con el mejor modelo de cada entrenamiento. Media de 3 semillas por fila, 4 con mapas variados.
+
+| Entrenamiento | Nivel 1 | Nivel 2 | Nivel 3 | Mapas nunca vistos |
+|---|---:|---:|---:|---:|
+| Acciones al azar | 0 % | 0 % | 0 % | 0 % |
+| Versión anterior, en nivel 1 | 89 % | 10 % | 0 % | 9 % |
+| Versión nueva, en nivel 1 | 98 % | 6 % | 0 % | 7 % |
+| Versión nueva, en nivel 2 | 4 % | 86 % | 0 % | 2 % |
+| Versión nueva, mapas variados | 81 % | 45 % | 12 % | 36 % |
+
+Cada mejora por separado en el nivel 1 (160 episodios, 3 semillas): escape medio de validación en el último 40 % del entrenamiento.
+
+| Configuración | Validación |
+|---|---:|
+| Versión anterior (75.000, 1 paso, uniforme) | 75,2 % |
+| Solo memoria de 300.000 | 73,4 % |
+| Solo retornos de 3 pasos | 83,9 % |
+| Solo repetición priorizada | 84,3 % |
+| Memoria + 3 pasos | 77,1 % |
+| Memoria + 3 pasos + priorizada + segunda amenaza | 95,2 % |
+| Lo anterior con penalización de 40 por eliminación | 97,9 % |
+| **Versión final** (penalización de 40, sin segunda amenaza) | 89,6 % |
+
+- La segunda amenaza (8 variables más) no mostró un efecto claro: algo mejor en niveles fijos y algo peor en mapas variados. Se descartó para mantener la red simple.
+- Los entrenamientos oscilan y hay pocas semillas: las diferencias pequeñas no son concluyentes.
+- El nivel 3 no está resuelto (0 % en 3 de los 4 entrenamientos con mapas variados).
+- Comandos de los modelos incluidos (varias semillas con `--seed`, elegido el de mejor validación): nivel 1 `--level 1 --episodes 160 --eval-every 10`; nivel 2 `--level 2 --episodes 350 --eval-every 10 --eps-decay 0.985 --lr-anneal 25000`; variado `--varied-maps --episodes 900 --eval-every 50 --eps-decay 0.995 --lr-anneal 60000`.
 
 ---
 
 ## Funciones Extra para la Exposición
-- **Velocidades `1x`, `3x`, `10x`, `MAX`** y botón **Entrenar 40 rondas** con progreso en vivo.
+- **Velocidades `1x`, `3x`, `10x`, `MAX`**, botón **Entrenar 40 rondas** con progreso en vivo y selector **Mapas variados** (alterna un mapa aleatorio en cada ronda entre los niveles base y mapas procedurales).
 - **Cerebro PyTorch en vivo:** brújula radial de los 9 valores $Q(s,a)$, valor de estado $V(s)$ y activaciones de la red neuronal en tiempo real.
 - **Editor en vivo (Modo Profesor):** agrega pilares (que bloquean conos de visión y recalculan el mapa geodésico al instante), barreras láser o cámaras en plena demostración.
 - **Modo Humano vs IA:** juega con `WASD` o flechas contra tu propia IA entrenada.
-- **Guardar / Cargar modelos `.pt`** desde el panel derecho.
+- **Guardar / Cargar modelos `.pt`** desde el panel derecho, con guardado automático del mejor modelo de la sesión en `models/mejor_sesion.pt`.
