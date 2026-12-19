@@ -7,7 +7,8 @@ Polyak soft target updates, live neural telemetry, and checkpoint I/O.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -59,13 +60,26 @@ class DuelingQNetwork(nn.Module):
 class ReplayBuffer:
     """Zero-allocation NumPy ring-buffer experience replay memory."""
 
-    def __init__(self, capacity: int = 75_000, state_dim: int = STATE_DIM):
+    def __init__(
+        self,
+        capacity: int = 300_000,
+        state_dim: int = STATE_DIM,
+        prioritized: bool = False,
+        alpha: float = 0.6,
+    ):
         self.capacity = capacity
+        self.prioritized = prioritized
+        self.alpha = alpha
         self.states = np.zeros((capacity, state_dim), dtype=np.float32)
         self.actions = np.zeros(capacity, dtype=np.int64)
         self.rewards = np.zeros(capacity, dtype=np.float32)
         self.next_states = np.zeros((capacity, state_dim), dtype=np.float32)
         self.dones = np.zeros(capacity, dtype=np.float32)
+        self.discounts = np.zeros(capacity, dtype=np.float32)
+        self.priorities: Optional[np.ndarray] = (
+            np.zeros(capacity, dtype=np.float64) if prioritized else None
+        )
+        self.max_priority: float = 1.0
         self.ptr = 0
         self.size = 0
 
@@ -77,37 +91,97 @@ class ReplayBuffer:
         next_states: np.ndarray,
         dones: np.ndarray,
         mask: np.ndarray,
+        discounts: Optional[np.ndarray] = None,
     ) -> int:
         """Push only transitions for agents that were alive before the step."""
         indices = np.nonzero(mask)[0]
-        count = len(indices)
+        count = int(len(indices))
         if count == 0:
             return 0
-        for idx in indices:
-            p = self.ptr
-            self.states[p] = states[idx]
-            self.actions[p] = actions[idx]
-            self.rewards[p] = rewards[idx]
-            self.next_states[p] = next_states[idx]
-            self.dones[p] = 1.0 if dones[idx] else 0.0
-            self.ptr = (p + 1) % self.capacity
-            if self.size < self.capacity:
-                self.size += 1
+
+        s = states[indices]
+        a = actions[indices]
+        r = rewards[indices]
+        ns = next_states[indices]
+        d = np.asarray(dones[indices], dtype=np.float32)
+        disc = (
+            np.ones(count, dtype=np.float32)
+            if discounts is None
+            else np.asarray(discounts[indices], dtype=np.float32)
+        )
+
+        # shortcut: one push never exceeds capacity (max 24 agents x n_step rows)
+        rows = (self.ptr + np.arange(count)) % self.capacity
+        self.states[rows] = s
+        self.actions[rows] = a
+        self.rewards[rows] = r
+        self.next_states[rows] = ns
+        self.dones[rows] = d
+        self.discounts[rows] = disc
+        if self.priorities is not None:
+            self.priorities[rows] = self.max_priority
+
+        self.ptr = (self.ptr + count) % self.capacity
+        self.size = min(self.capacity, self.size + count)
         return count
 
-    def sample(self, batch_size: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        idxs = np.random.randint(0, self.size, size=batch_size)
+    def sample(
+        self, batch_size: int, beta: float = 1.0
+    ) -> Tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        if self.prioritized and self.priorities is not None:
+            prios = self.priorities[: self.size]
+            cdf = np.cumsum(prios)
+            total = float(cdf[-1])
+            if total > 0.0:
+                u = np.random.random(batch_size) * total
+                idxs = np.clip(np.searchsorted(cdf, u), 0, self.size - 1)
+                probs = prios[idxs] / total
+                weights = (self.size * probs) ** (-beta)
+                max_w = float(weights.max())
+                if max_w > 0.0:
+                    weights = weights / max_w
+                weights = weights.astype(np.float32)
+            else:
+                idxs = np.random.randint(0, self.size, size=batch_size)
+                weights = np.ones(batch_size, dtype=np.float32)
+        else:
+            idxs = np.random.randint(0, self.size, size=batch_size)
+            weights = np.ones(batch_size, dtype=np.float32)
+
         return (
             self.states[idxs],
             self.actions[idxs],
             self.rewards[idxs],
             self.next_states[idxs],
             self.dones[idxs],
+            self.discounts[idxs],
+            idxs,
+            weights,
         )
+
+    def update_priorities(self, idxs: np.ndarray, td_abs: np.ndarray) -> None:
+        if not self.prioritized or self.priorities is None:
+            return
+        new_prios = (np.asarray(td_abs, dtype=np.float64) + 1e-3) ** self.alpha
+        self.priorities[idxs] = new_prios
+        if new_prios.size > 0:
+            self.max_priority = max(self.max_priority, float(new_prios.max()))
 
     def clear(self) -> None:
         self.ptr = 0
         self.size = 0
+        self.max_priority = 1.0
+        if self.priorities is not None:
+            self.priorities.fill(0.0)
 
 
 class DoubleDuelingDQNAgent:
@@ -123,8 +197,13 @@ class DoubleDuelingDQNAgent:
         batch_size: int = 256,
         eps_start: float = 0.95,
         eps_min: float = 0.05,
-        eps_decay_episodes: int = 110,
-        buffer_capacity: int = 75_000,
+        buffer_capacity: int = 300_000,
+        n_step: int = 3,
+        prioritized: bool = False,
+        beta_start: float = 0.4,
+        beta_steps: int = 30_000,
+        eps_decay: float = 0.972,
+        lr_anneal_steps: int = 9_000,
     ):
         # For this tiny MLP, measured CPU train step is 3.6 ms vs 6.4 ms on CUDA (transfer/launch overhead)
         self.device = torch.device("cpu")
@@ -140,9 +219,16 @@ class DoubleDuelingDQNAgent:
 
         self.eps_start = eps_start
         self.eps_min = eps_min
-        self.eps_decay_episodes = eps_decay_episodes
         self.epsilon = eps_start
         self.eval_mode = False
+
+        self.buffer_capacity = buffer_capacity
+        self.n_step = max(1, int(n_step))
+        self.prioritized = prioritized
+        self.beta_start = beta_start
+        self.eps_decay = eps_decay
+        self.lr_anneal_steps = lr_anneal_steps
+        self.beta_steps = max(1, int(beta_steps))
 
         self.online_net = DuelingQNetwork(state_dim, action_dim).to(self.device)
         self.target_net = DuelingQNetwork(state_dim, action_dim).to(self.device)
@@ -150,7 +236,12 @@ class DoubleDuelingDQNAgent:
         self.target_net.eval()
 
         self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=lr)
-        self.replay = ReplayBuffer(capacity=buffer_capacity, state_dim=state_dim)
+        self.replay = ReplayBuffer(
+            capacity=buffer_capacity,
+            state_dim=state_dim,
+            prioritized=prioritized,
+        )
+        self._pending: List[Deque[Tuple[np.ndarray, int, float]]] = []
 
         self.train_steps: int = 0
         self._lr_steps: int = 0
@@ -158,6 +249,10 @@ class DoubleDuelingDQNAgent:
         self.last_loss: float = 0.0
         self.smooth_loss: float = 0.0
         self.total_transitions: int = 0
+
+    def clear_pending(self) -> None:
+        """Discard any buffered incomplete n-step transitions."""
+        self._pending = []
 
     def reset_brain(self) -> None:
         """Re-initialize network weights, optimizer, replay buffer, and exploration."""
@@ -167,6 +262,7 @@ class DoubleDuelingDQNAgent:
         self.target_net.eval()
         self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=self.lr)
         self.replay.clear()
+        self.clear_pending()
         self.epsilon = self.eps_start
         self.train_steps = 0
         self._lr_steps = 0
@@ -178,6 +274,7 @@ class DoubleDuelingDQNAgent:
     def on_map_changed(self) -> None:
         """Clear stale experiences from the previous map and refresh exploration while keeping learned weights."""
         self.replay.clear()
+        self.clear_pending()
         if not self.eval_mode and self.train_steps > 0:
             self.epsilon = max(self.epsilon, 0.35)
             self._lr_steps = min(self._lr_steps, 3000)
@@ -187,7 +284,7 @@ class DoubleDuelingDQNAgent:
     def decay_epsilon(self) -> None:
         """Smooth exponential epsilon decay per completed wave/episode."""
         self.episodes_trained += 1
-        self.epsilon = max(self.eps_min, self.epsilon * 0.972)
+        self.epsilon = max(self.eps_min, self.epsilon * self.eps_decay)
 
     def select_actions(
         self, obs: np.ndarray, alive_mask: np.ndarray
@@ -244,15 +341,67 @@ class DoubleDuelingDQNAgent:
         dones: np.ndarray,
         alive_before: np.ndarray,
     ) -> None:
-        added = self.replay.push_batch(
-            states,
-            np.asarray(actions, dtype=np.int64),
-            rewards,
-            next_states,
-            dones,
-            alive_before,
-        )
-        self.total_transitions += added
+        n_agents = states.shape[0]
+        if len(self._pending) != n_agents:
+            self._pending = [deque() for _ in range(n_agents)]
+
+        out_s: List[np.ndarray] = []
+        out_a: List[int] = []
+        out_r: List[float] = []
+        out_ns: List[np.ndarray] = []
+        out_d: List[float] = []
+        out_disc: List[float] = []
+
+        gamma = self.gamma
+        n_step = self.n_step
+
+        for i in range(n_agents):
+            if not alive_before[i]:
+                continue
+            q = self._pending[i]
+            q.append((states[i].copy(), int(actions[i]), float(rewards[i])))
+
+            if dones[i]:
+                ns_copy = next_states[i].copy()
+                while q:
+                    ret = 0.0
+                    g = 1.0
+                    for _, _, r_j in q:
+                        ret += g * r_j
+                        g *= gamma
+                    s0, a0, _ = q.popleft()
+                    out_s.append(s0)
+                    out_a.append(a0)
+                    out_r.append(ret)
+                    out_ns.append(ns_copy)
+                    out_d.append(1.0)
+                    out_disc.append(g)
+            elif len(q) >= n_step:
+                ret = 0.0
+                g = 1.0
+                for _, _, r_j in q:
+                    ret += g * r_j
+                    g *= gamma
+                s0, a0, _ = q.popleft()
+                out_s.append(s0)
+                out_a.append(a0)
+                out_r.append(ret)
+                out_ns.append(next_states[i].copy())
+                out_d.append(0.0)
+                out_disc.append(g)
+
+        if out_s:
+            m = len(out_s)
+            added = self.replay.push_batch(
+                np.asarray(out_s, dtype=np.float32),
+                np.asarray(out_a, dtype=np.int64),
+                np.asarray(out_r, dtype=np.float32),
+                np.asarray(out_ns, dtype=np.float32),
+                np.asarray(out_d, dtype=np.float32),
+                np.ones(m, dtype=np.bool_),
+                np.asarray(out_disc, dtype=np.float32),
+            )
+            self.total_transitions += added
 
     def train_step(self, updates: int = 1) -> Optional[float]:
         """Run `updates` Double Dueling DQN gradient steps with soft target updates."""
@@ -261,12 +410,18 @@ class DoubleDuelingDQNAgent:
 
         loss_val = 0.0
         for _ in range(updates):
-            s, a, r, ns, d = self.replay.sample(self.batch_size)
+            beta = min(
+                1.0,
+                self.beta_start + (1.0 - self.beta_start) * (self.train_steps / self.beta_steps),
+            )
+            s, a, r, ns, d, disc, idxs, weights = self.replay.sample(self.batch_size, beta=beta)
             s_t = torch.from_numpy(s).to(self.device)
             a_t = torch.from_numpy(a).unsqueeze(1).to(self.device)
             r_t = torch.from_numpy(r).unsqueeze(1).to(self.device)
             ns_t = torch.from_numpy(ns).to(self.device)
             d_t = torch.from_numpy(d).unsqueeze(1).to(self.device)
+            disc_t = torch.from_numpy(disc).unsqueeze(1).to(self.device)
+            w_t = torch.from_numpy(weights).unsqueeze(1).to(self.device)
 
             # Current Q(s, a)
             q_pred = self.online_net(s_t).gather(1, a_t)
@@ -275,14 +430,19 @@ class DoubleDuelingDQNAgent:
             with torch.no_grad():
                 next_actions = self.online_net(ns_t).argmax(dim=1, keepdim=True)
                 next_q = self.target_net(ns_t).gather(1, next_actions)
-                q_target = r_t + self.gamma * (1.0 - d_t) * next_q
+                q_target = r_t + disc_t * (1.0 - d_t) * next_q
 
-            loss = F.smooth_l1_loss(q_pred, q_target)
+            elem_loss = F.smooth_l1_loss(q_pred, q_target, reduction="none")
+            loss = (w_t * elem_loss).mean()
 
             self.optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.online_net.parameters(), 5.0)
             self.optimizer.step()
+
+            if self.prioritized:
+                td_abs = (q_pred.detach() - q_target).abs().squeeze(1).cpu().numpy()
+                self.replay.update_priorities(idxs, td_abs)
 
             # Soft target network update (Polyak averaging)
             with torch.no_grad():
@@ -294,7 +454,7 @@ class DoubleDuelingDQNAgent:
             self._lr_steps += 1
             # Smoothly anneal learning rate from lr down to 0.25*lr for rock-solid late stability
             if self._lr_steps % 250 == 0:
-                decay = max(0.25, 1.0 - (self._lr_steps / 9000.0) * 0.75)
+                decay = max(0.25, 1.0 - (self._lr_steps / self.lr_anneal_steps) * 0.75)
                 for pg in self.optimizer.param_groups:
                     pg["lr"] = self.lr * decay
             self.last_loss = loss_val
@@ -359,8 +519,11 @@ class DoubleDuelingDQNAgent:
         }
 
     def save(self, path: str, extra: Optional[Dict[str, Any]] = None) -> None:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         payload = {
+            "state_dim": self.state_dim,
             "online_net": self.online_net.state_dict(),
             "target_net": self.target_net.state_dict(),
             "optimizer": self.optimizer.state_dict(),
@@ -374,6 +537,13 @@ class DoubleDuelingDQNAgent:
 
     def load(self, path: str) -> Dict[str, Any]:
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        online_sd = ckpt.get("online_net", {})
+        fc1_w = online_sd.get("fc1.weight")
+        if fc1_w is not None and fc1_w.shape[1] != self.state_dim:
+            raise ValueError(
+                f"Modelo incompatible: el checkpoint espera state_dim={fc1_w.shape[1]}, "
+                f"pero el agente actual usa state_dim={self.state_dim}."
+            )
         self.online_net.load_state_dict(ckpt["online_net"])
         self.target_net.load_state_dict(ckpt["target_net"])
         if "optimizer" in ckpt:
@@ -385,4 +555,5 @@ class DoubleDuelingDQNAgent:
         self.train_steps = int(ckpt.get("train_steps", 0))
         self.episodes_trained = int(ckpt.get("episodes_trained", 0))
         self.smooth_loss = float(ckpt.get("smooth_loss", 0.0))
+        self.clear_pending()
         return ckpt.get("extra", {})
