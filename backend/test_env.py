@@ -10,7 +10,8 @@ from typing import Tuple
 import numpy as np
 
 from .env import MuseumHeistEnv, STATE_DIM
-from .maps import dist_point_to_segment
+from .maps import LaserSpec, _generate_museum, build_level, build_procedural_level, dist_point_to_segment
+from .playable import is_playable
 
 
 def _bruteforce_nearest_threats(env: MuseumHeistEnv, x: float, y: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -146,10 +147,27 @@ def test_reward_weights_affect_rewards() -> None:
     )
 
 
+def test_generated_maps_are_playable() -> None:
+    # These seeds used to leave almost no safe route
+    rejected = [s for s in (1, 75, 110, 122) if not is_playable(_generate_museum(s, random.Random(s)))]
+    assert rejected == [1, 75, 110, 122]
+    for seed in rejected:
+        museum = build_procedural_level(seed)
+        assert is_playable(museum) and museum == build_procedural_level(seed)
+
+    assert all(is_playable(build_level(level)) for level in (1, 2, 3))
+
+    # A permanent beam across the whole museum cannot be crossed
+    blocked = build_level(1)
+    blocked.lasers.append(LaserSpec("wall", 450.0, 0.0, 450.0, 560.0, on_steps=10, off_steps=0))
+    assert not is_playable(blocked)
+
+
 def main() -> None:
     test_observation_shape_and_nearest_threats()
     test_load_random_map_deterministic_and_keeps_episode()
     test_reward_weights_affect_rewards()
+    test_generated_maps_are_playable()
     print("OK")
 
 

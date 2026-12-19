@@ -31,7 +31,7 @@ python -m backend.train_benchmark --varied-maps --episodes 120
 # Evaluar línea base aleatoria
 python -m backend.train_benchmark --random-baseline
 ```
-El script valida periódicamente cada `--eval-every` episodios (`15` por defecto, a partir del episodio `30`), guarda el mejor checkpoint en `models/` y evalúa al finalizar sobre los 3 niveles y mapas procedurales no vistos (semillas procedurales: `1–100000` entrenamiento, `800001–800008` validación, `900001–900020` prueba).
+El script valida periódicamente cada `--eval-every` episodios (`15` por defecto, a partir del episodio `30`), guarda el mejor checkpoint en `models/` y evalúa al finalizar sobre los 3 niveles y mapas procedurales no vistos (semillas procedurales: `1–100000` entrenamiento, `800001–800008` validación, `900001–900020` prueba). Cada mapa generado se comprueba antes de usarlo: `playable.py` busca una ruta que robe el diamante y salga a tiempo manteniendo 24 px de margen con cada amenaza, y si no existe genera otro con la misma semilla (ocurre en un 5 % de los casos).
 
 Suite de pruebas unitarias y de integración:
 ```powershell
@@ -50,6 +50,7 @@ python -m backend.test_train
 ├── iniciar.bat                 # Acceso directo de un clic para Windows
 ├── backend/
 │   ├── __init__.py             # Inicialización del paquete backend
+│   ├── playable.py             # Comprueba que cada mapa generado tenga una ruta segura
 │   ├── maps.py                 # 3 niveles, mapas procedurales, raycasting 2D, oclusión y campo geodésico BFS
 │   ├── env.py                  # Entorno paralelo de sigilo (32 características, física, recompensas)
 │   ├── dqn.py                  # Agente Double Dueling DQN en PyTorch + Replay Buffer priorizado

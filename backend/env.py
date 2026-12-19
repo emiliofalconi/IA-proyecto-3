@@ -243,8 +243,8 @@ class MuseumHeistEnv:
         self.reset()
 
     def set_max_steps(self, n: int) -> None:
-        """Change the round length; it applies to the current round too."""
-        self.max_steps = max(100, min(2000, int(n)))
+        """Change the round length; it applies to the current round too. A perfect route already takes 240-380 steps."""
+        self.max_steps = max(300, min(2000, int(n)))
 
     def set_human_mode(self, enabled: bool) -> None:
         self.human_enabled = enabled

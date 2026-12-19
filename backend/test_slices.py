@@ -95,11 +95,11 @@ def test_3x_early_step_event_preserved() -> None:
 
 def test_set_max_steps() -> None:
     ctrl = SimulationController()
-    for sent, expected in ((150, 150), (5, 100), (99999, 2000), (120, 120)):
+    for sent, expected in ((340, 340), (5, 300), (99999, 2000), (320, 320)):
         asyncio.run(ctrl.handle_command(None, {"cmd": "set_max_steps", "value": sent}))  # type: ignore[arg-type]
         assert ctrl.env.max_steps == expected
     asyncio.run(ctrl.handle_command(None, {"cmd": "set_level", "level": 2}))  # type: ignore[arg-type]
-    assert ctrl.env.max_steps == 120, "round length must survive a map change"
+    assert ctrl.env.max_steps == 320, "round length must survive a map change"
 
     env = ctrl.env
     env.guards, env.cameras, env.map.lasers = [], [], []

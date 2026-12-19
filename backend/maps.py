@@ -1189,9 +1189,19 @@ def _generate_cameras(
 
 def build_procedural_level(seed: int) -> MuseumMap:
     """Deterministically generate a playable museum heist map from a numeric seed."""
+    from .playable import is_playable  # here because playable.py needs env.py, which imports this module
+
     seed_int = int(seed)
     rng = random.Random(seed_int)
+    for _ in range(20):
+        museum = _generate_museum(seed_int, rng)
+        if is_playable(museum):
+            break
+    return museum
 
+
+def _generate_museum(seed_int: int, rng: random.Random) -> MuseumMap:
+    """Draw one candidate map; it may leave no safe route."""
     spawn, diamond, exit_pos = _choose_anchor_points(rng)
     obstacles = _generate_obstacles(rng, spawn, diamond, exit_pos)
 
