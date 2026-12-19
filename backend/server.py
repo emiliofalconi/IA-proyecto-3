@@ -23,7 +23,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .dqn import DoubleDuelingDQNAgent
-from .env import MuseumHeistEnv
+from .env import MAX_STEPS, MuseumHeistEnv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT_DIR / "frontend"
@@ -269,6 +269,9 @@ class SimulationController:
                 self.env.set_num_agents(n)
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = f"Escuadrón ajustado a {self.env.num_agents} agentes"
+            elif cmd == "set_max_steps":
+                self.env.set_max_steps(data.get("value", MAX_STEPS))
+                toast = f"Rondas de {self.env.max_steps} pasos como máximo"
             elif cmd == "eval_mode":
                 self.agent.clear_pending()
                 self.agent.eval_mode = bool(data.get("value", False))

@@ -785,6 +785,11 @@ input:focus-visible {
   border-color: var(--border-strong);
 }
 
+.steps-input {
+  width: 68px;
+  cursor: text;
+}
+
 .mini-select.full {
   flex: 1;
   min-width: 0;

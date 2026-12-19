@@ -31,6 +31,7 @@
   const elHudDiamonds = $("hud-diamonds");
   const elHudEscapes = $("hud-escapes");
   const elHudStep = $("hud-step");
+  const elMaxSteps = $("input-max-steps");
 
   const elBtnPause = $("btn-pause");
   const elIconPause = $("icon-pause");
@@ -596,6 +597,7 @@
     setText(elHudDiamonds, r.diamond_carriers);
     setText(elHudEscapes, r.extracted_count);
     setText(elHudStep, `${r.step}/${r.max_steps}`);
+    if (document.activeElement !== elMaxSteps) elMaxSteps.value = r.max_steps;
 
     // Dock row 1: pause, speeds, turbo burst button, demo mode
     setPressed(elBtnPause, isPaused);
@@ -966,6 +968,13 @@
     panelDirty = true;
     forcePanelNow = true;
     send({ cmd: "eval_mode", value: next });
+  });
+
+  elMaxSteps.addEventListener("change", () => {
+    const n = Math.round(Number(elMaxSteps.value));
+    if (!n) return;
+    elMaxSteps.value = Math.min(2000, Math.max(100, n));
+    send({ cmd: "set_max_steps", value: Number(elMaxSteps.value) });
   });
 
   $("sel-squad").addEventListener("change", (e) => {

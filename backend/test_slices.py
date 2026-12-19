@@ -93,6 +93,23 @@ def test_3x_early_step_event_preserved() -> None:
     assert payload["render"]["events"] == events
 
 
+def test_set_max_steps() -> None:
+    ctrl = SimulationController()
+    for sent, expected in ((150, 150), (5, 100), (99999, 2000), (120, 120)):
+        asyncio.run(ctrl.handle_command(None, {"cmd": "set_max_steps", "value": sent}))  # type: ignore[arg-type]
+        assert ctrl.env.max_steps == expected
+    asyncio.run(ctrl.handle_command(None, {"cmd": "set_level", "level": 2}))  # type: ignore[arg-type]
+    assert ctrl.env.max_steps == 120, "round length must survive a map change"
+
+    env = ctrl.env
+    env.guards, env.cameras, env.map.lasers = [], [], []
+    done, steps = False, 0
+    while not done:
+        _, _, _, done, _ = env.step([0] * env.num_agents, record_events=False)
+        steps += 1
+    assert steps == 120, f"round lasted {steps} steps"
+
+
 def test_varied_maps() -> None:
     ctrl = SimulationController()
     ctrl._map_rng = random.Random(42)
@@ -247,6 +264,7 @@ def main() -> None:
     _warmup_torch()
     test_burst_5_episodes()
     test_3x_step_limit()
+    test_set_max_steps()
     test_3x_early_step_event_preserved()
     test_varied_maps()
     test_incompatible_checkpoint()

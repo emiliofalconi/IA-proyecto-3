@@ -60,7 +60,7 @@ AGENT_SPEED = 6.2
 GUARD_RADIUS = 12.0
 DIAMOND_RADIUS = 18.0
 EXIT_RADIUS = 30.0
-MAX_STEPS = 420
+MAX_STEPS = 420  # default round length; adjustable per env with set_max_steps
 
 
 @dataclass
@@ -167,6 +167,7 @@ class MuseumHeistEnv:
         self.num_agents = max(1, min(24, num_agents))
         self.progress_weight = float(progress_weight)
         self.elim_penalty = float(elim_penalty)
+        self.max_steps = MAX_STEPS
         self.base_map: MuseumMap = build_level(level_id)
         self.map: MuseumMap = self.base_map.clone()
         self.diamond_field: GeodesicField
@@ -240,6 +241,10 @@ class MuseumHeistEnv:
     def set_num_agents(self, n: int) -> None:
         self.num_agents = max(1, min(24, int(n)))
         self.reset()
+
+    def set_max_steps(self, n: int) -> None:
+        """Change the round length; it applies to the current round too."""
+        self.max_steps = max(100, min(2000, int(n)))
 
     def set_human_mode(self, enabled: bool) -> None:
         self.human_enabled = enabled
@@ -560,7 +565,7 @@ class MuseumHeistEnv:
             in_danger_soon = 1.0
 
         obs[30] = in_danger_soon
-        obs[31] = max(0.0, 1.0 - (self.step_count / MAX_STEPS))
+        obs[31] = max(0.0, 1.0 - (self.step_count / self.max_steps))
         return obs
 
     def focused_agent_index(self) -> int:
@@ -777,7 +782,7 @@ class MuseumHeistEnv:
         human_still_playing = (
             self.human_enabled and self.human_agent is not None and self.human_agent.alive
         )
-        time_up = self.step_count >= MAX_STEPS
+        time_up = self.step_count >= self.max_steps
         episode_done = time_up or (not any_ai_alive and not human_still_playing)
 
         if time_up:
@@ -904,7 +909,7 @@ class MuseumHeistEnv:
             "level_subtitle": self.map.subtitle,
             "level_difficulty": self.map.difficulty,
             "step": self.step_count,
-            "max_steps": MAX_STEPS,
+            "max_steps": self.max_steps,
             "episode": self.episode,
             "spawn": list(self.map.spawn),
             "diamond": list(self.map.diamond),
