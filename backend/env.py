@@ -34,7 +34,7 @@ from .maps import (
     raycast_walls,
 )
 
-STATE_DIM = 40
+STATE_DIM = 32
 NUM_ACTIONS = 9
 ACTION_NAMES = ["WAIT", "N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
@@ -159,14 +159,12 @@ class MuseumHeistEnv:
         self,
         level_id: int = 1,
         num_agents: int = 12,
-        second_threats: bool = True,
         progress_weight: float = 0.085,
         elim_penalty: float = 40.0,
     ):
         self.level_id = level_id
         self.seed: Optional[int] = None
         self.num_agents = max(1, min(24, num_agents))
-        self.second_threats = bool(second_threats)
         self.progress_weight = float(progress_weight)
         self.elim_penalty = float(elim_penalty)
         self.base_map: MuseumMap = build_level(level_id)
@@ -439,36 +437,31 @@ class MuseumHeistEnv:
         return False
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Observation Builder (40-dim Markovian state per agent)
+    # Observation Builder (32-dim Markovian state per agent)
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _fill_threat_slots(
+    def _fill_nearest_threat(
         self,
         obs: np.ndarray,
         cands: List[Tuple[float, float, float, float, float]],
         prox_idx: int,
-        slot_bases: Tuple[int, ...],
+        base: int,
         max_range: float,
         scale: float,
         out_of_range_v2: float = 0.0,
     ) -> None:
-        cands.sort(key=lambda item: item[0])
-        for rank, base in enumerate(slot_bases):
-            if rank == 1 and not self.second_threats:
-                break
-            if rank < len(cands) and cands[rank][0] <= max_range:
-                d, dx, dy, f2, f3 = cands[rank]
-                if rank == 0:
-                    obs[prox_idx] = min(1.0, d / scale)
+        if cands:
+            d, dx, dy, f2, f3 = min(cands, key=lambda item: item[0])
+            if d <= max_range:
+                obs[prox_idx] = min(1.0, d / scale)
                 obs[base] = max(-1.0, min(1.0, dx / scale))
                 obs[base + 1] = max(-1.0, min(1.0, dy / scale))
                 obs[base + 2] = f2
                 obs[base + 3] = f3
-            else:
-                if rank == 0:
-                    obs[prox_idx] = 1.0
-                if out_of_range_v2 != 0.0:
-                    obs[base + 2] = out_of_range_v2
+                return
+        obs[prox_idx] = 1.0
+        if out_of_range_v2 != 0.0:
+            obs[base + 2] = out_of_range_v2
 
     def _observe_agent(self, a: ThiefAgent, laser_states: List[Tuple[LaserSpec, bool, bool, float]], record_rays: bool = False) -> np.ndarray:
         obs = np.zeros(STATE_DIM, dtype=np.float32)
@@ -537,7 +530,7 @@ class MuseumHeistEnv:
         if record_rays:
             self.last_focused_rays = ray_viz
 
-        # Nearest and second-nearest laser timing features (indices 4, 22..25, 32..35)
+        # Nearest laser timing features (indices 4, 22..25)
         laser_cands: List[Tuple[float, float, float, float, float]] = []
         in_danger_soon = 0.0
 
@@ -548,9 +541,9 @@ class MuseumHeistEnv:
             if d < 28.0 and (active or warning):
                 in_danger_soon = 1.0
 
-        self._fill_threat_slots(obs, laser_cands, 4, (22, 32), 240.0, 220.0, out_of_range_v2=-0.5)
+        self._fill_nearest_threat(obs, laser_cands, 4, 22, 240.0, 220.0, out_of_range_v2=-0.5)
 
-        # Nearest and second-nearest guard or camera features (indices 5, 26..29, 36..39)
+        # Nearest guard or camera features (indices 5, 26..29)
         watcher_sources = (
             [(g.x, g.y, g.facing) for g in self.guards]
             + [(c.spec.x, c.spec.y, c.facing) for c in self.cameras]
@@ -561,7 +554,7 @@ class MuseumHeistEnv:
             dy = wy - a.y
             watcher_cands.append((math.hypot(dx, dy), dx, dy, math.cos(wfacing), math.sin(wfacing)))
 
-        self._fill_threat_slots(obs, watcher_cands, 5, (26, 36), 260.0, 250.0)
+        self._fill_nearest_threat(obs, watcher_cands, 5, 26, 260.0, 250.0)
 
         if in_danger_soon < 0.5 and self._point_in_any_vision_cone(a.x, a.y, pad=26.0):
             in_danger_soon = 1.0

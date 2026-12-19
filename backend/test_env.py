@@ -1,9 +1,11 @@
-"""Minimal assertion-based tests for MuseumHeistEnv 40-dim state and config."""
+"""Minimal assertion-based tests for MuseumHeistEnv 32-dim state and config."""
 
 from __future__ import annotations
 
 import math
 import random
+
+from typing import Tuple
 
 import numpy as np
 
@@ -11,7 +13,7 @@ from .env import MuseumHeistEnv, STATE_DIM
 from .maps import dist_point_to_segment
 
 
-def _bruteforce_second_threats(env: MuseumHeistEnv, x: float, y: float) -> np.ndarray:
+def _bruteforce_nearest_threats(env: MuseumHeistEnv, x: float, y: float) -> Tuple[np.ndarray, np.ndarray]:
     sim_clock = env.step_count + env.phase_shift
     lasers = []
     for ls in env.map.lasers:
@@ -28,31 +30,34 @@ def _bruteforce_second_threats(env: MuseumHeistEnv, x: float, y: float) -> np.nd
         watchers.append((math.hypot(c.spec.x - x, c.spec.y - y), c.spec.x - x, c.spec.y - y, math.cos(c.facing), math.sin(c.facing)))
     watchers.sort(key=lambda item: item[0])
 
-    expected = np.zeros(8, dtype=np.float32)
-    if len(lasers) >= 2 and lasers[1][0] <= 240.0:
-        _, dx, dy, state, phase = lasers[1]
-        expected[0] = max(-1.0, min(1.0, dx / 220.0))
-        expected[1] = max(-1.0, min(1.0, dy / 220.0))
-        expected[2] = state
-        expected[3] = phase
+    prox = np.ones(2, dtype=np.float32)
+    slots = np.zeros(8, dtype=np.float32)
+    if lasers and lasers[0][0] <= 240.0:
+        d, dx, dy, state, phase = lasers[0]
+        prox[0] = min(1.0, d / 220.0)
+        slots[0] = max(-1.0, min(1.0, dx / 220.0))
+        slots[1] = max(-1.0, min(1.0, dy / 220.0))
+        slots[2] = state
+        slots[3] = phase
     else:
-        expected[2] = -0.5
+        slots[2] = -0.5
 
-    if len(watchers) >= 2 and watchers[1][0] <= 260.0:
-        _, dx, dy, fx, fy = watchers[1]
-        expected[4] = max(-1.0, min(1.0, dx / 250.0))
-        expected[5] = max(-1.0, min(1.0, dy / 250.0))
-        expected[6] = fx
-        expected[7] = fy
+    if watchers and watchers[0][0] <= 260.0:
+        d, dx, dy, fx, fy = watchers[0]
+        prox[1] = min(1.0, d / 250.0)
+        slots[4] = max(-1.0, min(1.0, dx / 250.0))
+        slots[5] = max(-1.0, min(1.0, dy / 250.0))
+        slots[6] = fx
+        slots[7] = fy
 
-    return expected
+    return prox, slots
 
 
-def test_observation_shape_and_second_threats() -> None:
-    assert STATE_DIM == 40
+def test_observation_shape_and_nearest_threats() -> None:
+    assert STATE_DIM == 32
     env = MuseumHeistEnv(level_id=3, num_agents=5)
     obs = env.get_observations()
-    assert obs.shape == (5, 40), f"expected (5, 40), got {obs.shape}"
+    assert obs.shape == (5, 32), f"expected (5, 32), got {obs.shape}"
     assert obs.dtype == np.float32
 
     positions = [
@@ -68,45 +73,13 @@ def test_observation_shape_and_second_threats() -> None:
         a.alive = True
         a.x, a.y = px, py
         got = env.get_observations()[idx % len(env.agents)]
-        expected = _bruteforce_second_threats(env, px, py)
-        assert np.allclose(got[32:40], expected, atol=1e-6), (
-            f"pos {(px, py)}: got {got[32:40].tolist()} != expected {expected.tolist()}"
+        exp_prox, exp_slots = _bruteforce_nearest_threats(env, px, py)
+        assert np.allclose(got[4:6], exp_prox, atol=1e-6), (
+            f"pos {(px, py)}: got prox {got[4:6].tolist()} != expected {exp_prox.tolist()}"
         )
-
-
-def test_second_threats_false_matches_first_32() -> None:
-    random.seed(12345)
-    env_on = MuseumHeistEnv(level_id=3, num_agents=6, second_threats=True)
-    obs_on = env_on.get_observations()
-
-    random.seed(12345)
-    env_off = MuseumHeistEnv(level_id=3, num_agents=6, second_threats=False)
-    obs_off = env_off.get_observations()
-
-    assert obs_on.shape == (6, 40)
-    assert obs_off.shape == (6, 40)
-    assert np.array_equal(obs_on[:, :32], obs_off[:, :32]), "indices 0..31 differ when second_threats=False"
-    assert np.all(obs_off[:, 32:40] == 0.0), f"expected zeros in 32..39, got {obs_off[:, 32:40]}"
-
-    actions = [1, 2, 3, 4, 5, 6]
-    next_on, r_on, d_on, ep_on, _ = env_on.step(actions, record_events=False)
-    next_off, r_off, d_off, ep_off, _ = env_off.step(actions, record_events=False)
-    assert np.array_equal(next_on[:, :32], next_off[:, :32])
-    assert np.all(next_off[:, 32:40] == 0.0)
-    assert np.array_equal(r_on, r_off)
-    assert np.array_equal(d_on, d_off)
-    assert ep_on == ep_off
-
-
-def test_single_watcher_gives_zeros() -> None:
-    env = MuseumHeistEnv(level_id=1, num_agents=1)
-    env.guards = []
-    assert len(env.cameras) == 1
-    cam = env.cameras[0]
-    env.agents[0].x = cam.spec.x
-    env.agents[0].y = cam.spec.y
-    obs = env.get_observations()[0]
-    assert np.all(obs[36:40] == 0.0), f"expected zeros for missing second watcher, got {obs[36:40]}"
+        assert np.allclose(got[22:30], exp_slots, atol=1e-6), (
+            f"pos {(px, py)}: got slots {got[22:30].tolist()} != expected {exp_slots.tolist()}"
+        )
 
 
 def test_load_random_map_deterministic_and_keeps_episode() -> None:
@@ -174,9 +147,7 @@ def test_reward_weights_affect_rewards() -> None:
 
 
 def main() -> None:
-    test_observation_shape_and_second_threats()
-    test_second_threats_false_matches_first_32()
-    test_single_watcher_gives_zeros()
+    test_observation_shape_and_nearest_threats()
     test_load_random_map_deterministic_and_keeps_episode()
     test_reward_weights_affect_rewards()
     print("OK")

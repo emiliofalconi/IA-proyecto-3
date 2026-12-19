@@ -241,7 +241,6 @@ def train_and_evaluate(
     capacity: int = 300_000,
     n_step: int = 3,
     per: bool = True,
-    second_threats: bool = True,
     progress_weight: float = 0.085,
     elim_penalty: float = 40.0,
     eps_decay: float = 0.972,
@@ -260,7 +259,6 @@ def train_and_evaluate(
     _set_global_seed(seed)
 
     env_kwargs: Dict[str, Any] = {
-        "second_threats": second_threats,
         "progress_weight": progress_weight,
         "elim_penalty": elim_penalty,
     }
@@ -274,7 +272,6 @@ def train_and_evaluate(
         "capacity": capacity,
         "n_step": n_step,
         "per": per,
-        "second_threats": second_threats,
         "progress_weight": progress_weight,
         "elim_penalty": elim_penalty,
         "eps_decay": eps_decay,
@@ -458,7 +455,6 @@ def main() -> None:
     parser.add_argument("--capacity", type=int, default=300_000)
     parser.add_argument("--n-step", type=int, default=3)
     parser.add_argument("--per", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--no-second-threats", action="store_true")
     parser.add_argument("--progress-weight", type=float, default=0.085)
     parser.add_argument("--elim-penalty", type=float, default=40.0)
     parser.add_argument("--eps-decay", type=float, default=0.972)
@@ -480,7 +476,6 @@ def main() -> None:
         capacity=args.capacity,
         n_step=args.n_step,
         per=args.per,
-        second_threats=not args.no_second_threats,
         progress_weight=args.progress_weight,
         elim_penalty=args.elim_penalty,
         eps_decay=args.eps_decay,

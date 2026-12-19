@@ -129,12 +129,12 @@ def test_incompatible_checkpoint() -> None:
         tmp_path = Path(tmpdir)
         server.MODELS_DIR = tmp_path
         try:
-            bad_ckpt = tmp_path / "bad_32.pt"
+            bad_ckpt = tmp_path / "bad_24.pt"
             torch.save(
                 {
-                    "state_dim": 32,
-                    "online_net": {"fc1.weight": torch.zeros(128, 32)},
-                    "target_net": {"fc1.weight": torch.zeros(128, 32)},
+                    "state_dim": 24,
+                    "online_net": {"fc1.weight": torch.zeros(128, 24)},
+                    "target_net": {"fc1.weight": torch.zeros(128, 24)},
                 },
                 bad_ckpt,
             )
@@ -153,7 +153,7 @@ def test_incompatible_checkpoint() -> None:
                 sent_payloads.append(payload)
 
             ctrl.broadcast = capture_broadcast  # type: ignore[method-assign]
-            asyncio.run(ctrl.handle_command(None, {"cmd": "load_model", "name": "bad_32.pt"}))  # type: ignore[arg-type]
+            asyncio.run(ctrl.handle_command(None, {"cmd": "load_model", "name": "bad_24.pt"}))  # type: ignore[arg-type]
 
             assert sent_payloads, "expected broadcast payload with error toast"
             toast = sent_payloads[-1].get("toast", "")

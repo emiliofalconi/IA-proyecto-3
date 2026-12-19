@@ -251,7 +251,7 @@
               <div class="brain-canvas-box">
                 <canvas id="net-canvas"></canvas>
               </div>
-              <div class="sub-caption">Dueling: 40 → 128 → 128 → V + A → 9</div>
+              <div class="sub-caption">Dueling: 32 → 128 → 128 → V + A → 9</div>
             </div>
           </div>
         </section>
@@ -359,12 +359,11 @@
 
         <div class="guide-grid">
           <div class="guide-box">
-            <h4>1. Espacio de estados (S — 40 variables)</h4>
+            <h4>1. Espacio de estados (S — 32 variables)</h4>
             <ul>
               <li><strong>Navegación (6):</strong> flujo geodésico (BFS) hacia el diamante o salida, distancia normalizada, bandera <code>tiene_diamante</code> y cercanía al láser o vigilante más próximo (invariante a la traslación).</li>
               <li><strong>Sensores LIDAR 8-dir (16):</strong> 8 direcciones × 2 lecturas: 8 distancias a paredes y pilares más 8 intensidades de peligro (láser activo, advertencia, conos de visión).</li>
               <li><strong>Amenazas cercanas y tiempo (10):</strong> vector relativo, estado y fase del láser más cercano; posición y orientación del guardia o cámara más cercano; alerta inminente y tiempo restante.</li>
-              <li><strong>Segundo láser y vigilante más cercano (8):</strong> vector relativo, estado y fase del segundo láser más cercano; posición y orientación del segundo guardia o cámara más cercano.</li>
             </ul>
           </div>
 
