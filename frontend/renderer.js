@@ -421,7 +421,7 @@ class MuseumRenderer {
         this._spawnBurst(ev.x, ev.y, col, 18);
         this.pulseRings.push({ x: ev.x, y: ev.y, r: 4, maxR: 40, color: col, alpha: 0.95 });
         const icon = ev.cause === "laser" ? "LÁSER" : ev.cause === "guard" ? "GUARDIA" : "CÁMARA";
-        const label = ev.human ? "¡CAZADO!" : `${icon} -20`;
+        const label = ev.human ? "¡CAZADO!" : `${icon} -40`;
         this.floatTexts.push({ x: ev.x, y: ev.y - 12, text: label, color: col, life: 42, maxLife: 42 });
         this.alarmFlash = Math.min(1.0, this.alarmFlash + 0.35);
         this.audio?.playElim(ev.cause);

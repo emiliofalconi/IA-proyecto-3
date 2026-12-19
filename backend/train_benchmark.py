@@ -243,7 +243,7 @@ def train_and_evaluate(
     per: bool = True,
     second_threats: bool = True,
     progress_weight: float = 0.085,
-    elim_penalty: float = 20.0,
+    elim_penalty: float = 40.0,
     eps_decay: float = 0.972,
     lr_anneal: int = 9_000,
     varied_maps: bool = False,
@@ -460,7 +460,7 @@ def main() -> None:
     parser.add_argument("--per", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--no-second-threats", action="store_true")
     parser.add_argument("--progress-weight", type=float, default=0.085)
-    parser.add_argument("--elim-penalty", type=float, default=20.0)
+    parser.add_argument("--elim-penalty", type=float, default=40.0)
     parser.add_argument("--eps-decay", type=float, default=0.972)
     parser.add_argument("--lr-anneal", type=int, default=9_000)
     parser.add_argument("--varied-maps", action="store_true")

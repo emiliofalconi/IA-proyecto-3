@@ -161,7 +161,7 @@ class MuseumHeistEnv:
         num_agents: int = 12,
         second_threats: bool = True,
         progress_weight: float = 0.085,
-        elim_penalty: float = 20.0,
+        elim_penalty: float = 40.0,
     ):
         self.level_id = level_id
         self.seed: Optional[int] = None

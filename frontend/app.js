@@ -267,10 +267,10 @@
       if (ev.type === "elim") {
         const cause =
           ev.cause === "laser"
-            ? "eliminado por barrera láser (-20)"
+            ? "eliminado por barrera láser (-40)"
             : ev.cause === "guard"
-              ? "detectado por un guardia (-20)"
-              : "detectado por una cámara (-20)";
+              ? "detectado por un guardia (-40)"
+              : "detectado por una cámara (-40)";
         queueLog("elim", tag, [{ bold: who }, { text: ` ${cause}` }]);
       } else if (ev.type === "diamond") {
         queueLog("diamond", tag, [
