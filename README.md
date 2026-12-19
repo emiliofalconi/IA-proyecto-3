@@ -100,6 +100,7 @@ Cada agente recibe un vector Markoviano normalizado de **32 características**:
 - **Double DQN + retornos $n$-step ($n = 3$):** la red online selecciona la mejor acción futura $a^* = \arg\max_{a'} Q_{\text{online}}(s_{t+n}, a')$ y la red objetivo evalúa el retorno descontado de 3 pasos:
   $$y_t = \sum_{k=0}^{n-1} \gamma^k r_{t+k} + \gamma^n (1 - d)\, Q_{\text{target}}(s_{t+n}, a^*)$$
 - **Replay Priorizado y exploración estilo Ape-X:** los agentes paralelos comparten la misma red y un *Prioritized Experience Replay* de **300,000** transiciones ($\alpha = 0.6$, $\beta$ de $0.4$ a $1.0$ en $30{,}000$ pasos), operando con distintos niveles de exploración alrededor de $\varepsilon$ global (decaimiento exponencial $\varepsilon \leftarrow \max(0.05,\, 0.972 \cdot \varepsilon)$ desde $0.95$).
+- **Repaso entre mapas:** al cambiar de mapa se guarda una muestra de hasta 40.000 transiciones del anterior (los 8 más recientes) y la mitad de cada lote sale de esos mapas, para reducir el olvido catastrófico. Dura mientras la app esté abierta: los `.pt` guardan los pesos, no las experiencias.
 - **Actualizaciones suaves Polyak:** $\theta_{\text{target}} \leftarrow (1 - \tau)\theta_{\text{target}} + \tau \theta_{\text{online}}$ con $\tau = 0.006$, $\gamma = 0.985$ y pérdida Huber (`SmoothL1Loss`) ponderada por importancia.
 
 ---
@@ -133,6 +134,17 @@ Cada mejora por separado en el nivel 1 (160 episodios, 3 semillas): escape medio
 - Los entrenamientos oscilan y hay pocas semillas: las diferencias pequeñas no son concluyentes.
 - El nivel 3 no está resuelto (0 % en 3 de los 4 entrenamientos con mapas variados).
 - Comandos de los modelos incluidos (varias semillas con `--seed`, elegido el de mejor validación): nivel 1 `--level 1 --episodes 160 --eval-every 10`; nivel 2 `--level 2 --episodes 350 --eval-every 10 --eps-decay 0.985 --lr-anneal 25000`; variado `--varied-maps --episodes 900 --eval-every 50 --eps-decay 0.995 --lr-anneal 60000`.
+
+### Olvido al cambiar de nivel
+Secuencia nivel 1 (160 rondas), nivel 2 (240) y vuelta al nivel 1 (60), con 3 semillas. Media de escapes sin exploración, medida cada 20 rondas en el nivel 2 y cada 10 en la vuelta.
+
+| Memoria al cambiar de nivel | Nivel 1 mientras entrena el 2 | Nivel 2 al volver al 1 | Nivel 1 al volver |
+|---|---:|---:|---:|
+| Borrarla (versión anterior) | 18 % | 20 % | 73 % |
+| Conservarla sin repartir los lotes | 49 % | 38 % | 85 % |
+| **Repaso repartido (actual)** | 45 % | 76 % | 81 % |
+
+El repaso reduce el olvido, pero no lo elimina: el nivel 1 cae de 99 % a 45 % de media mientras se entrena el nivel 2, con mucha variación entre semillas (30–65 %). Se midió con la variante de 37 variables descartada arriba, igual para las tres filas.
 
 ---
 

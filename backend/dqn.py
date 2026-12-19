@@ -57,6 +57,10 @@ class DuelingQNetwork(nn.Module):
         return q
 
 
+REHEARSAL_PER_MAP = 40_000  # transitions kept from each map the agent leaves
+REHEARSAL_MAPS = 8  # shortcut: only the 8 most recent maps are rehearsed, raise it if sessions visit more
+
+
 class ReplayBuffer:
     """Zero-allocation NumPy ring-buffer experience replay memory."""
 
@@ -176,6 +180,19 @@ class ReplayBuffer:
         if new_prios.size > 0:
             self.max_priority = max(self.max_priority, float(new_prios.max()))
 
+    def sample_into(self, other: "ReplayBuffer") -> None:
+        """Copy a uniform random subset (as many as fit) into `other`."""
+        idxs = np.random.permutation(self.size)[: other.capacity]
+        other.push_batch(
+            self.states[idxs],
+            self.actions[idxs],
+            self.rewards[idxs],
+            self.next_states[idxs],
+            self.dones[idxs],
+            np.ones(len(idxs), dtype=np.bool_),
+            self.discounts[idxs],
+        )
+
     def clear(self) -> None:
         self.ptr = 0
         self.size = 0
@@ -242,6 +259,8 @@ class DoubleDuelingDQNAgent:
             prioritized=prioritized,
         )
         self._pending: List[Deque[Tuple[np.ndarray, int, float]]] = []
+        self.map_key: Any = None
+        self.rehearsal: Dict[Any, ReplayBuffer] = {}
 
         self.train_steps: int = 0
         self._lr_steps: int = 0
@@ -262,6 +281,7 @@ class DoubleDuelingDQNAgent:
         self.target_net.eval()
         self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=self.lr)
         self.replay.clear()
+        self.rehearsal.clear()
         self.clear_pending()
         self.epsilon = self.eps_start
         self.train_steps = 0
@@ -271,11 +291,31 @@ class DoubleDuelingDQNAgent:
         self.smooth_loss = 0.0
         self.total_transitions = 0
 
-    def on_map_changed(self) -> None:
-        """Clear stale experiences from the previous map and refresh exploration while keeping learned weights."""
-        self.replay.clear()
+    def on_map_changed(self, key: Any, refresh_exploration: bool = True) -> None:
+        """
+        Keep a sample of the map being left so training keeps rehearsing it (avoids catastrophic
+        forgetting), and recover the sample of `key` if the agent has already been there.
+        """
         self.clear_pending()
-        if not self.eval_mode and self.train_steps > 0:
+        if key == self.map_key:
+            return
+        if self.replay.size > 0:
+            kept = ReplayBuffer(
+                min(REHEARSAL_PER_MAP, self.replay.size), self.state_dim, self.prioritized, self.replay.alpha
+            )
+            self.replay.sample_into(kept)
+            self.rehearsal[self.map_key] = kept
+        self.replay.clear()
+        self.map_key = key
+
+        known = self.rehearsal.pop(key, None)
+        if known is not None:
+            known.sample_into(self.replay)
+        while len(self.rehearsal) > REHEARSAL_MAPS:
+            self.rehearsal.pop(next(iter(self.rehearsal)))
+
+        # A map it already knows does not need a new burst of exploration
+        if known is None and refresh_exploration and not self.eval_mode and self.train_steps > 0:
             self.epsilon = max(self.epsilon, 0.35)
             self._lr_steps = min(self._lr_steps, 3000)
             for pg in self.optimizer.param_groups:
@@ -403,6 +443,22 @@ class DoubleDuelingDQNAgent:
             )
             self.total_transitions += added
 
+    def _sample_batch(self, beta: float) -> Tuple[List[np.ndarray], List[Tuple[ReplayBuffer, np.ndarray]]]:
+        """Half of the batch from the current map and half shared by the maps visited before."""
+        old = list(self.rehearsal.values())
+        if not old:
+            *data, idxs, weights = self.replay.sample(self.batch_size, beta=beta)
+            return [*data, weights], [(self.replay, idxs)]
+
+        shares = [len(part) for part in np.array_split(np.arange(self.batch_size // 2), len(old))]
+        plan = [(self.replay, self.batch_size - sum(shares)), *zip(old, shares)]
+        parts, origin = [], []
+        for buf, n in plan:
+            *data, idxs, weights = buf.sample(n, beta=beta)
+            parts.append([*data, weights])
+            origin.append((buf, idxs))
+        return [np.concatenate(cols) for cols in zip(*parts)], origin
+
     def train_step(self, updates: int = 1) -> Optional[float]:
         """Run `updates` Double Dueling DQN gradient steps with soft target updates."""
         if self.eval_mode or self.replay.size < max(self.batch_size, 512):
@@ -414,7 +470,7 @@ class DoubleDuelingDQNAgent:
                 1.0,
                 self.beta_start + (1.0 - self.beta_start) * (self.train_steps / self.beta_steps),
             )
-            s, a, r, ns, d, disc, idxs, weights = self.replay.sample(self.batch_size, beta=beta)
+            (s, a, r, ns, d, disc, weights), origin = self._sample_batch(beta)
             s_t = torch.from_numpy(s).to(self.device)
             a_t = torch.from_numpy(a).unsqueeze(1).to(self.device)
             r_t = torch.from_numpy(r).unsqueeze(1).to(self.device)
@@ -442,7 +498,10 @@ class DoubleDuelingDQNAgent:
 
             if self.prioritized:
                 td_abs = (q_pred.detach() - q_target).abs().squeeze(1).cpu().numpy()
-                self.replay.update_priorities(idxs, td_abs)
+                start = 0
+                for buf, idxs in origin:
+                    buf.update_priorities(idxs, td_abs[start : start + len(idxs)])
+                    start += len(idxs)
 
             # Soft target network update (Polyak averaging)
             with torch.no_grad():

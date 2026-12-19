@@ -63,10 +63,16 @@ class SimulationController:
         self.best_escape_rate: float = 0.0
         self._escape_window: Deque[float] = deque(maxlen=10)
         self.best_window: Optional[float] = None
+        self._sync_map()
 
     def _reset_best_window(self) -> None:
         self._escape_window.clear()
         self.best_window = None
+
+    def _sync_map(self, refresh_exploration: bool = True) -> None:
+        """Tell the agent which map it trains on, so it files experiences per map."""
+        key = "varied" if self.varied_maps else (self.env.level_id, self.env.seed)
+        self.agent.on_map_changed(key, refresh_exploration)
 
     def _build_save_extra(self) -> Dict[str, Any]:
         return {
@@ -229,13 +235,11 @@ class SimulationController:
                     self.speed = val
             elif cmd == "set_level":
                 lvl = int(data.get("level", 1))
-                changed = (self.env.level_id != lvl) or (self.env.seed is not None)
                 self.varied_maps = False
                 self._reset_best_window()
                 self.agent.clear_pending()
                 self.env.load_level(lvl)
-                if changed and not self.agent.eval_mode:
-                    self.agent.on_map_changed()
+                self._sync_map()
                 self.obs = self.env.get_observations(record_focused_rays=True)
                 toast = f"Nivel {lvl} cargado: {self.env.map.name}"
             elif cmd == "generate_world":
@@ -245,19 +249,17 @@ class SimulationController:
                 except (TypeError, ValueError):
                     toast = "Semilla inválida: ingresa un número entero"
                 else:
-                    changed = (self.env.level_id != 0) or (self.env.seed != seed_val)
                     self.varied_maps = False
                     self._reset_best_window()
                     self.agent.clear_pending()
                     self.env.load_procedural(seed_val)
-                    if changed and not self.agent.eval_mode:
-                        self.agent.on_map_changed()
+                    self._sync_map()
                     self.obs = self.env.get_observations(record_focused_rays=True)
                     toast = f"Mapa procedural generado (Semilla: {seed_val})"
             elif cmd == "varied_maps":
                 self.varied_maps = bool(data.get("value", not self.varied_maps))
                 self._reset_best_window()
-                self.agent.clear_pending()
+                self._sync_map(refresh_exploration=False)
                 toast = (
                     "Modo Mapas variados activado (mapa aleatorio en cada ronda)"
                     if self.varied_maps
@@ -364,6 +366,7 @@ class SimulationController:
                             if lvl != self.env.level_id:
                                 self.env.load_level(lvl)
                             lvl_label = f"Nivel {lvl}"
+                        self._sync_map(refresh_exploration=False)
                         self.env.episode = int(extra.get("episode", self.agent.episodes_trained))
                         if "history" in extra and isinstance(extra["history"], list):
                             self.history = list(extra["history"])

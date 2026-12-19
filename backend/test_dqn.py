@@ -197,6 +197,47 @@ def test_train_step_both_modes() -> None:
         assert agent.train_steps == 2
 
 
+def test_rehearsal_across_maps() -> None:
+    np.random.seed(0)
+    torch.manual_seed(0)
+    agent = DoubleDuelingDQNAgent(state_dim=4, action_dim=3, batch_size=32, buffer_capacity=2048, n_step=1)
+
+    def fill(mark: float, steps: int = 200) -> None:
+        for _ in range(steps):
+            s = np.full((4, 4), mark, dtype=np.float32)
+            agent.store_transitions(s, [0] * 4, np.zeros(4), s, np.zeros(4, dtype=np.bool_), np.ones(4, dtype=np.bool_))
+
+    agent.on_map_changed("a")
+    fill(1.0)
+    agent.on_map_changed("b")
+    assert agent.replay.size == 0 and agent.rehearsal["a"].size == 800
+    fill(2.0)
+    agent.on_map_changed("c")
+    fill(3.0)
+    (s, *_), origin = agent._sample_batch(beta=0.5)
+    marks = s[:, 0].tolist()
+    assert [marks.count(m) for m in (3.0, 1.0, 2.0)] == [16, 8, 8], marks
+
+    assert agent.train_step(updates=2) is not None
+    assert agent.rehearsal["a"].priorities.min() < 1.0, "rehearsed priorities were not updated"
+
+    agent.epsilon = 0.1
+    agent.on_map_changed("a")  # back to a known map: its memory returns and exploration stays low
+    assert agent.replay.size == 800 and set(agent.rehearsal) == {"b", "c"}
+    assert (agent.replay.states[:800] == 1.0).all() and agent.epsilon == 0.1
+    agent.on_map_changed("a")
+    assert agent.replay.size == 800
+    agent.on_map_changed("d")
+    assert agent.epsilon == 0.35
+
+    for i in range(12):
+        fill(5.0, steps=2)
+        agent.on_map_changed(i)
+    assert len(agent.rehearsal) == 8
+    agent.reset_brain()
+    assert not agent.rehearsal and agent.replay.size == 0
+
+
 def main() -> None:
     test_n_step_5_step_episode()
     test_n_step_1_matches_plain_transitions()
@@ -204,6 +245,7 @@ def main() -> None:
     test_prioritized_sampling()
     test_load_rejects_wrong_state_dim()
     test_train_step_both_modes()
+    test_rehearsal_across_maps()
     print("OK")
 
 
