@@ -129,6 +129,7 @@ Cada mejora por separado en el nivel 1 (160 episodios, 3 semillas): escape medio
 | **Versión final** (penalización de 40, sin segunda amenaza) | 89,6 % |
 
 - La segunda amenaza (8 variables más) no mostró un efecto claro: algo mejor en niveles fijos y algo peor en mapas variados. Se descartó para mantener la red simple.
+- Darle a la red la cuenta atrás del próximo giro de guardias y cámaras y del encendido de los láseres (5 variables más) tampoco dio una mejora clara con las mismas semillas: 99 % frente a 98 % en el nivel 1, 82 % frente a 86 % en el nivel 2 y 33 % frente a 36 % en mapas nunca vistos. Se descartó.
 - Los entrenamientos oscilan y hay pocas semillas: las diferencias pequeñas no son concluyentes.
 - El nivel 3 no está resuelto (0 % en 3 de los 4 entrenamientos con mapas variados).
 - Comandos de los modelos incluidos (varias semillas con `--seed`, elegido el de mejor validación): nivel 1 `--level 1 --episodes 160 --eval-every 10`; nivel 2 `--level 2 --episodes 350 --eval-every 10 --eps-decay 0.985 --lr-anneal 25000`; variado `--varied-maps --episodes 900 --eval-every 50 --eps-decay 0.995 --lr-anneal 60000`.
