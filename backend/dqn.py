@@ -64,7 +64,7 @@ class ReplayBuffer:
         self,
         capacity: int = 300_000,
         state_dim: int = STATE_DIM,
-        prioritized: bool = False,
+        prioritized: bool = True,
         alpha: float = 0.6,
     ):
         self.capacity = capacity
@@ -199,7 +199,7 @@ class DoubleDuelingDQNAgent:
         eps_min: float = 0.05,
         buffer_capacity: int = 300_000,
         n_step: int = 3,
-        prioritized: bool = False,
+        prioritized: bool = True,
         beta_start: float = 0.4,
         beta_steps: int = 30_000,
         eps_decay: float = 0.972,

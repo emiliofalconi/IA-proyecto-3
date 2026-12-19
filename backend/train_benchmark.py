@@ -240,7 +240,7 @@ def train_and_evaluate(
     seed: int = 42,
     capacity: int = 300_000,
     n_step: int = 3,
-    per: bool = False,
+    per: bool = True,
     second_threats: bool = True,
     progress_weight: float = 0.085,
     elim_penalty: float = 20.0,
@@ -457,7 +457,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--capacity", type=int, default=300_000)
     parser.add_argument("--n-step", type=int, default=3)
-    parser.add_argument("--per", action="store_true")
+    parser.add_argument("--per", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--no-second-threats", action="store_true")
     parser.add_argument("--progress-weight", type=float, default=0.085)
     parser.add_argument("--elim-penalty", type=float, default=20.0)
