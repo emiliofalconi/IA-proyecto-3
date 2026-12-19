@@ -34,7 +34,7 @@ from .maps import (
     raycast_walls,
 )
 
-STATE_DIM = 32
+STATE_DIM = 40
 NUM_ACTIONS = 9
 ACTION_NAMES = ["WAIT", "N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
@@ -155,10 +155,20 @@ class ThiefAgent:
 class MuseumHeistEnv:
     """Parallel-agent Stealth Museum RL Environment."""
 
-    def __init__(self, level_id: int = 1, num_agents: int = 12):
+    def __init__(
+        self,
+        level_id: int = 1,
+        num_agents: int = 12,
+        second_threats: bool = True,
+        progress_weight: float = 0.085,
+        elim_penalty: float = 20.0,
+    ):
         self.level_id = level_id
         self.seed: Optional[int] = None
         self.num_agents = max(1, min(24, num_agents))
+        self.second_threats = bool(second_threats)
+        self.progress_weight = float(progress_weight)
+        self.elim_penalty = float(elim_penalty)
         self.base_map: MuseumMap = build_level(level_id)
         self.map: MuseumMap = self.base_map.clone()
         self.diamond_field: GeodesicField
@@ -215,6 +225,19 @@ class MuseumHeistEnv:
         self.map = self.base_map.clone()
         self._rebuild_geodesic()
         self.reset()
+
+    def load_random_map(
+        self,
+        rng: random.Random,
+        levels: Tuple[int, ...] = (1, 2, 3),
+        procedural_prob: float = 0.7,
+        seed_range: Tuple[int, int] = (1, 100_000),
+    ) -> None:
+        """Load either a procedural map or a built-in level using the provided RNG."""
+        if rng.random() < procedural_prob:
+            self.load_procedural(rng.randint(*seed_range))
+        else:
+            self.load_level(rng.choice(levels))
 
     def set_num_agents(self, n: int) -> None:
         self.num_agents = max(1, min(24, int(n)))
@@ -416,8 +439,36 @@ class MuseumHeistEnv:
         return False
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Observation Builder (32-dim Markovian state per agent)
+    # Observation Builder (40-dim Markovian state per agent)
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _fill_threat_slots(
+        self,
+        obs: np.ndarray,
+        cands: List[Tuple[float, float, float, float, float]],
+        prox_idx: int,
+        slot_bases: Tuple[int, ...],
+        max_range: float,
+        scale: float,
+        out_of_range_v2: float = 0.0,
+    ) -> None:
+        cands.sort(key=lambda item: item[0])
+        for rank, base in enumerate(slot_bases):
+            if rank == 1 and not self.second_threats:
+                break
+            if rank < len(cands) and cands[rank][0] <= max_range:
+                d, dx, dy, f2, f3 = cands[rank]
+                if rank == 0:
+                    obs[prox_idx] = min(1.0, d / scale)
+                obs[base] = max(-1.0, min(1.0, dx / scale))
+                obs[base + 1] = max(-1.0, min(1.0, dy / scale))
+                obs[base + 2] = f2
+                obs[base + 3] = f3
+            else:
+                if rank == 0:
+                    obs[prox_idx] = 1.0
+                if out_of_range_v2 != 0.0:
+                    obs[base + 2] = out_of_range_v2
 
     def _observe_agent(self, a: ThiefAgent, laser_states: List[Tuple[LaserSpec, bool, bool, float]], record_rays: bool = False) -> np.ndarray:
         obs = np.zeros(STATE_DIM, dtype=np.float32)
@@ -486,63 +537,31 @@ class MuseumHeistEnv:
         if record_rays:
             self.last_focused_rays = ray_viz
 
-        # Nearest laser timing features (indices 22..25)
-        best_l_dist = 1e9
-        best_l_dx, best_l_dy = 0.0, 0.0
-        best_l_state = -0.5
-        best_l_phase = 0.0
+        # Nearest and second-nearest laser timing features (indices 4, 22..25, 32..35)
+        laser_cands: List[Tuple[float, float, float, float, float]] = []
         in_danger_soon = 0.0
 
         for ls, active, warning, phase in laser_states:
             d, cx, cy = dist_point_to_segment(a.x, a.y, ls.x1, ls.y1, ls.x2, ls.y2)
-            if d < best_l_dist:
-                best_l_dist = d
-                best_l_dx = cx - a.x
-                best_l_dy = cy - a.y
-                best_l_state = 1.0 if active else (0.5 if warning else -0.5)
-                best_l_phase = phase
+            state = 1.0 if active else (0.5 if warning else -0.5)
+            laser_cands.append((d, cx - a.x, cy - a.y, state, phase))
             if d < 28.0 and (active or warning):
                 in_danger_soon = 1.0
 
-        if best_l_dist <= 240.0:
-            obs[4] = min(1.0, best_l_dist / 220.0)
-            obs[22] = max(-1.0, min(1.0, best_l_dx / 220.0))
-            obs[23] = max(-1.0, min(1.0, best_l_dy / 220.0))
-            obs[24] = best_l_state
-            obs[25] = best_l_phase
-        else:
-            obs[4] = 1.0
-            obs[24] = -0.5
+        self._fill_threat_slots(obs, laser_cands, 4, (22, 32), 240.0, 220.0, out_of_range_v2=-0.5)
 
-        # Nearest guard or camera features (indices 5, 26..29)
-        best_w_dist = 1e9
-        best_w_dx, best_w_dy = 0.0, 0.0
-        best_w_fx, best_w_fy = 0.0, 0.0
-        for g in self.guards:
-            d = math.hypot(g.x - a.x, g.y - a.y)
-            if d < best_w_dist:
-                best_w_dist = d
-                best_w_dx = g.x - a.x
-                best_w_dy = g.y - a.y
-                best_w_fx = math.cos(g.facing)
-                best_w_fy = math.sin(g.facing)
-        for c in self.cameras:
-            d = math.hypot(c.spec.x - a.x, c.spec.y - a.y)
-            if d < best_w_dist:
-                best_w_dist = d
-                best_w_dx = c.spec.x - a.x
-                best_w_dy = c.spec.y - a.y
-                best_w_fx = math.cos(c.facing)
-                best_w_fy = math.sin(c.facing)
+        # Nearest and second-nearest guard or camera features (indices 5, 26..29, 36..39)
+        watcher_sources = (
+            [(g.x, g.y, g.facing) for g in self.guards]
+            + [(c.spec.x, c.spec.y, c.facing) for c in self.cameras]
+        )
+        watcher_cands: List[Tuple[float, float, float, float, float]] = []
+        for wx, wy, wfacing in watcher_sources:
+            dx = wx - a.x
+            dy = wy - a.y
+            watcher_cands.append((math.hypot(dx, dy), dx, dy, math.cos(wfacing), math.sin(wfacing)))
 
-        if best_w_dist <= 260.0:
-            obs[5] = min(1.0, best_w_dist / 250.0)
-            obs[26] = max(-1.0, min(1.0, best_w_dx / 250.0))
-            obs[27] = max(-1.0, min(1.0, best_w_dy / 250.0))
-            obs[28] = best_w_fx
-            obs[29] = best_w_fy
-        else:
-            obs[5] = 1.0
+        self._fill_threat_slots(obs, watcher_cands, 5, (26, 36), 260.0, 250.0)
 
         if in_danger_soon < 0.5 and self._point_in_any_vision_cone(a.x, a.y, pad=26.0):
             in_danger_soon = 1.0
@@ -629,7 +648,7 @@ class MuseumHeistEnv:
         field_obj = self.exit_field if a.has_diamond else self.diamond_field
         new_geo = field_obj.query(a.x, a.y)
         delta = a.prev_geo_dist - new_geo
-        reward += delta * 0.085
+        reward += delta * self.progress_weight
         a.prev_geo_dist = new_geo
 
         # 1. Check Active Laser Elimination (both endpoint proximity & sweep crossing)
@@ -650,7 +669,7 @@ class MuseumHeistEnv:
                 a.alive = False
                 a.eliminated_by = "laser"
                 a.death_pos = (a.x, a.y)
-                reward -= 20.0
+                reward -= self.elim_penalty
                 a.total_reward += reward
                 if record_events:
                     self.events.append({"type": "elim", "cause": "laser", "x": round(a.x, 1), "y": round(a.y, 1), "agent_id": a.id, "human": a.is_human})
@@ -663,7 +682,7 @@ class MuseumHeistEnv:
                 a.alive = False
                 a.eliminated_by = "guard"
                 a.death_pos = (a.x, a.y)
-                reward -= 20.0
+                reward -= self.elim_penalty
                 a.total_reward += reward
                 if record_events:
                     self.events.append({"type": "elim", "cause": "guard", "x": round(a.x, 1), "y": round(a.y, 1), "agent_id": a.id, "human": a.is_human})
@@ -676,7 +695,7 @@ class MuseumHeistEnv:
                 a.alive = False
                 a.eliminated_by = "camera"
                 a.death_pos = (a.x, a.y)
-                reward -= 20.0
+                reward -= self.elim_penalty
                 a.total_reward += reward
                 if record_events:
                     self.events.append({"type": "elim", "cause": "camera", "x": round(a.x, 1), "y": round(a.y, 1), "agent_id": a.id, "human": a.is_human})
