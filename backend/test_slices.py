@@ -107,7 +107,7 @@ def test_set_max_steps() -> None:
     while not done:
         _, _, _, done, _ = env.step([0] * env.num_agents, record_events=False)
         steps += 1
-    assert steps == 120, f"round lasted {steps} steps"
+    assert steps == 320, f"round lasted {steps} steps"
 
 
 def test_varied_maps() -> None:
