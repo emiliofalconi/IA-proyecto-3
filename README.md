@@ -53,6 +53,7 @@ python -m backend.test_train
 │   ├── playable.py             # Comprueba que cada mapa generado tenga una ruta segura
 │   ├── maps.py                 # 3 niveles, mapas procedurales, raycasting 2D, oclusión y campo geodésico BFS
 │   ├── env.py                  # Entorno paralelo de sigilo (32 características, física, recompensas)
+│   ├── practice.py             # Repaso en segundo plano de los mapas anteriores
 │   ├── dqn.py                  # Agente Double Dueling DQN en PyTorch + Replay Buffer priorizado
 │   ├── server.py               # Servidor Starlette + WebSocket en tiempo real
 │   ├── train_benchmark.py      # Script CLI de entrenamiento, validación y evaluación en mapas no vistos
@@ -143,9 +144,26 @@ Secuencia nivel 1 (160 rondas), nivel 2 (240) y vuelta al nivel 1 (60), con 3 se
 |---|---:|---:|---:|
 | Borrarla (versión anterior) | 18 % | 20 % | 73 % |
 | Conservarla sin repartir los lotes | 49 % | 38 % | 85 % |
-| **Repaso repartido (actual)** | 45 % | 76 % | 81 % |
+| Repaso repartido | 45 % | 76 % | 81 % |
 
 El repaso reduce el olvido, pero no lo elimina: el nivel 1 cae de 99 % a 45 % de media mientras se entrena el nivel 2, con mucha variación entre semillas (30–65 %). Se midió con la variante de 37 variables descartada arriba, igual para las tres filas.
+
+Sobre ese repaso se probaron otros cambios, ya con la red actual de 32 variables y la misma secuencia:
+- **Exploración guiada:** al explorar, casi siempre elige entre las 3 acciones mejor valoradas en vez de una cualquiera (al menos un 10 % sigue siendo totalmente al azar).
+- **Mantener la acción:** cada acción exploratoria dura de 2 a 5 pasos, sin cambiar el porcentaje total de exploración.
+- **Repasar jugando:** `practice.py` juega en segundo plano los mapas anteriores, un paso de cada 3, y renueva sus recuerdos.
+
+| Variante | Semillas | Nivel 2 mientras se entrena | Nivel 1 mientras entrena el 2 | Nivel 2 al volver al 1 | Nivel 1 al volver |
+|---|---:|---:|---:|---:|---:|
+| Solo repaso repartido | 4 | 67 % | 53 % | 42 % | 80 % |
+| + repasar jugando | 4 | 58 % | 84 % | 71 % | 89 % |
+| + exploración guiada | 4 | 63 % | 63 % | 64 % | 88 % |
+| + guiada y mantenida | 7 | 77 % | 81 % | 83 % | 86 % |
+| **+ guiada, mantenida y repasar jugando (actual)** | 7 | 74 % | 92 % | 87 % | 89 % |
+
+Repasar jugando añade hasta un 33 % más de partidas simuladas por ronda, con las mismas actualizaciones de la red. Cuesta unos 3 puntos en el nivel nuevo, dentro de la variación entre semillas. Los modelos incluidos y la tabla de Resultados son anteriores a estos tres cambios; para entrenar como entonces: `--no-guided --no-hold-explore`.
+
+Los modelos guardados (`.pt`) incluyen hasta 10.000 recuerdos por mapa, así que el repaso continúa al cargarlos. Los archivos antiguos siguen funcionando, pero sin recuerdos.
 
 ---
 

@@ -8,7 +8,9 @@ import tempfile
 import numpy as np
 import torch
 
-from .dqn import DoubleDuelingDQNAgent, ReplayBuffer
+from .dqn import GUIDED_TOP_K, REHEARSAL_PER_MAP, DoubleDuelingDQNAgent, ReplayBuffer
+from .env import MuseumHeistEnv
+from .practice import MapPractice
 
 
 def test_n_step_5_step_episode() -> None:
@@ -209,6 +211,7 @@ def test_rehearsal_across_maps() -> None:
 
     agent.on_map_changed("a")
     fill(1.0)
+    assert agent.train_step(updates=1) is not None
     agent.on_map_changed("b")
     assert agent.replay.size == 0 and agent.rehearsal["a"].size == 800
     fill(2.0)
@@ -238,6 +241,162 @@ def test_rehearsal_across_maps() -> None:
     assert not agent.rehearsal and agent.replay.size == 0
 
 
+def test_guided_and_hold_exploration() -> None:
+    np.random.seed(7)
+    torch.manual_seed(7)
+
+    # Guided exploration with low epsilon picks mostly from top-K Q actions
+    agent = DoubleDuelingDQNAgent(state_dim=4, action_dim=9, guided=True, hold_explore=False)
+    obs = np.random.randn(6, 4).astype(np.float32)
+    alive = np.ones(6, dtype=np.bool_)
+    with torch.no_grad():
+        q5 = agent.online_net(torch.from_numpy(obs)).cpu().numpy()[5]
+    top_k = set(np.argsort(q5)[-GUIDED_TOP_K:].tolist())
+
+    exp_total = 0
+    in_top_k = 0
+    for _ in range(4000):
+        actions, explores = agent.select_actions(obs, alive, epsilon=0.05)
+        if explores[5]:
+            exp_total += 1
+            if actions[5] in top_k:
+                in_top_k += 1
+    assert exp_total > 100, f"too few exploratory samples: {exp_total}"
+    assert in_top_k / exp_total > 0.80, f"expected mostly top-{GUIDED_TOP_K}, got {in_top_k}/{exp_total}"
+
+    # Held exploration maintains expected total exploratory fraction and clears on death
+    hold_agent = DoubleDuelingDQNAgent(state_dim=4, action_dim=9, guided=True, hold_explore=True)
+    hold_agent.epsilon = 0.30
+    expected_eps = 0.30 * (0.6 + 0.75 * (3 / 5))
+    exp_steps = 0
+    steps = 5000
+    for _ in range(steps):
+        _, explores = hold_agent.select_actions(obs, alive)
+        exp_steps += int(explores[3])
+    frac = exp_steps / steps
+    assert abs(frac - expected_eps) <= 0.03, f"held explore frac {frac:.3f} != {expected_eps:.3f}"
+
+    hold_agent._held[2] = (4, 2)
+    dead_mask = alive.copy()
+    dead_mask[2] = False
+    hold_agent.select_actions(obs, dead_mask)
+    assert 2 not in hold_agent._held, "dead agent entry was not removed from _held"
+
+    # eval_mode keeps agent 0 strictly greedy
+    hold_agent.eval_mode = True
+    with torch.no_grad():
+        greedy_0 = int(np.argmax(hold_agent.online_net(torch.from_numpy(obs)).cpu().numpy()[0]))
+    for _ in range(200):
+        actions, explores = hold_agent.select_actions(obs, alive)
+        assert actions[0] == greedy_0 and not explores[0]
+
+
+def test_save_load_memories() -> None:
+    np.random.seed(11)
+    torch.manual_seed(11)
+    src = DoubleDuelingDQNAgent(state_dim=4, action_dim=3, batch_size=32, buffer_capacity=2048, n_step=1)
+
+    src.on_map_changed((1, None))
+    for _ in range(150):
+        s = np.random.randn(4, 4).astype(np.float32)
+        src.store_transitions(
+            s, [0, 1, 2, 0], np.ones(4, dtype=np.float32), s + 0.5,
+            np.zeros(4, dtype=np.bool_), np.ones(4, dtype=np.bool_),
+        )
+    assert src.train_step(updates=1) is not None
+
+    src.on_map_changed((2, None))
+    s2 = (np.arange(40 * 4, dtype=np.float32).reshape(40, 4) - 20.0) * 0.25
+    src.store_transitions(
+        s2, [i % 3 for i in range(40)], np.full(40, 2.5, dtype=np.float32), s2 + 1.0,
+        np.array([i == 39 for i in range(40)], dtype=np.bool_), np.ones(40, dtype=np.bool_),
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ckpt_path = os.path.join(tmpdir, "with_mem.pt")
+        legacy_path = os.path.join(tmpdir, "no_mem.pt")
+        bad_path = os.path.join(tmpdir, "bad_dim.pt")
+        src.save(ckpt_path)
+
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert set(ckpt["memories"].keys()) == {(1, None), (2, None)}
+        mem2 = ckpt["memories"][(2, None)]
+        assert mem2["states"].dtype == torch.float16 and mem2["next_states"].dtype == torch.float16
+        assert mem2["actions"].dtype == torch.int8 and mem2["rewards"].dtype == torch.float32
+
+        dst = DoubleDuelingDQNAgent(state_dim=4, action_dim=3, batch_size=32, buffer_capacity=2048, n_step=1)
+        dst.on_map_changed("stale")
+        dst.store_transitions(
+            np.zeros((2, 4), dtype=np.float32), [0, 1], np.zeros(2), np.zeros((2, 4), dtype=np.float32),
+            np.zeros(2, dtype=np.bool_), np.ones(2, dtype=np.bool_),
+        )
+        dst.load(ckpt_path)
+        assert dst.replay.size == 0 and dst.map_key is None
+        assert set(dst.rehearsal.keys()) == {(1, None), (2, None)}
+        assert dst.rehearsal[(1, None)].size == 600
+        assert dst.rehearsal[(1, None)].capacity == REHEARSAL_PER_MAP
+        assert dst.rehearsal[(2, None)].size == 40
+        assert np.allclose(dst.rehearsal[(2, None)].states[:40].mean(), s2.mean(), atol=1e-2)
+        assert np.allclose(dst.rehearsal[(2, None)].rewards[:40], 2.5)
+
+        # Legacy .pt without "memories" still loads and clears old memories
+        ckpt.pop("memories")
+        torch.save(ckpt, legacy_path)
+        dst.load(legacy_path)
+        assert dst.replay.size == 0 and dst.rehearsal == {} and dst.map_key is None
+
+        # Restore a memory, then verify mismatched state_dim fails before clearing it
+        dst.load(ckpt_path)
+        DoubleDuelingDQNAgent(state_dim=6, action_dim=3, buffer_capacity=64).save(bad_path)
+        raised = False
+        try:
+            dst.load(bad_path)
+        except ValueError:
+            raised = True
+        assert raised, "expected ValueError for mismatched state_dim"
+        assert set(dst.rehearsal.keys()) == {(1, None), (2, None)}
+
+
+def test_map_practice() -> None:
+    np.random.seed(5)
+    torch.manual_seed(5)
+    agent = DoubleDuelingDQNAgent(buffer_capacity=4096)
+    env = MuseumHeistEnv(level_id=1, num_agents=12)
+    obs = env.get_observations()
+    agent.on_map_changed((1, None), refresh_exploration=False)
+
+    for _ in range(55):
+        alive = np.array([a.alive for a in env.agents], dtype=np.bool_)
+        actions, explores = agent.select_actions(obs, alive)
+        next_obs, rewards, dones, ep_done, _ = env.step(actions, explores=explores, record_events=False)
+        agent.store_transitions(obs, actions, rewards, next_obs, dones, alive)
+        obs = env.reset() if ep_done else next_obs
+    assert agent.train_step(updates=1) is not None
+
+    agent.on_map_changed((2, None), refresh_exploration=False)
+    lvl1_before = agent.rehearsal[(1, None)].size
+    replay_before = agent.replay.size
+    total_before = agent.total_transitions
+    train_before = agent.train_steps
+
+    practice = MapPractice()
+    agent.eval_mode = True
+    for _ in range(30):
+        practice.step(agent)
+    assert agent.rehearsal[(1, None)].size == lvl1_before
+    assert agent.replay.size == replay_before
+    assert agent.total_transitions == total_before
+    assert agent.train_steps == train_before
+
+    agent.eval_mode = False
+    for _ in range(60):
+        practice.step(agent)
+    assert agent.rehearsal[(1, None)].size > lvl1_before
+    assert agent.replay.size == replay_before
+    assert agent.total_transitions == total_before
+    assert agent.train_steps == train_before
+
+
 def main() -> None:
     test_n_step_5_step_episode()
     test_n_step_1_matches_plain_transitions()
@@ -246,6 +405,9 @@ def main() -> None:
     test_load_rejects_wrong_state_dim()
     test_train_step_both_modes()
     test_rehearsal_across_maps()
+    test_guided_and_hold_exploration()
+    test_save_load_memories()
+    test_map_practice()
     print("OK")
 
 

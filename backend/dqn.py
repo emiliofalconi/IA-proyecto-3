@@ -59,6 +59,10 @@ class DuelingQNetwork(nn.Module):
 
 REHEARSAL_PER_MAP = 40_000  # transitions kept from each map the agent leaves
 REHEARSAL_MAPS = 8  # shortcut: only the 8 most recent maps are rehearsed, raise it if sessions visit more
+SAVED_PER_MAP = 10_000
+GUIDED_TOP_K = 3
+EXPLORE_HOLD = (2, 5)
+MIN_UNIFORM = 0.1
 
 
 class ReplayBuffer:
@@ -182,6 +186,8 @@ class ReplayBuffer:
 
     def sample_into(self, other: "ReplayBuffer") -> None:
         """Copy a uniform random subset (as many as fit) into `other`."""
+        if self.size == 0:
+            return
         idxs = np.random.permutation(self.size)[: other.capacity]
         other.push_batch(
             self.states[idxs],
@@ -221,6 +227,8 @@ class DoubleDuelingDQNAgent:
         beta_steps: int = 30_000,
         eps_decay: float = 0.972,
         lr_anneal_steps: int = 9_000,
+        guided: bool = True,
+        hold_explore: bool = True,
     ):
         # For this tiny MLP, measured CPU train step is 3.6 ms vs 6.4 ms on CUDA (transfer/launch overhead)
         self.device = torch.device("cpu")
@@ -246,6 +254,8 @@ class DoubleDuelingDQNAgent:
         self.eps_decay = eps_decay
         self.lr_anneal_steps = lr_anneal_steps
         self.beta_steps = max(1, int(beta_steps))
+        self.guided = guided
+        self.hold_explore = hold_explore
 
         self.online_net = DuelingQNetwork(state_dim, action_dim).to(self.device)
         self.target_net = DuelingQNetwork(state_dim, action_dim).to(self.device)
@@ -259,6 +269,7 @@ class DoubleDuelingDQNAgent:
             prioritized=prioritized,
         )
         self._pending: List[Deque[Tuple[np.ndarray, int, float]]] = []
+        self._held: Dict[int, Tuple[int, int]] = {}
         self.map_key: Any = None
         self.rehearsal: Dict[Any, ReplayBuffer] = {}
 
@@ -270,8 +281,9 @@ class DoubleDuelingDQNAgent:
         self.total_transitions: int = 0
 
     def clear_pending(self) -> None:
-        """Discard any buffered incomplete n-step transitions."""
+        """Discard any buffered incomplete n-step transitions and held exploratory actions."""
         self._pending = []
+        self._held.clear()
 
     def reset_brain(self) -> None:
         """Re-initialize network weights, optimizer, replay buffer, and exploration."""
@@ -299,10 +311,9 @@ class DoubleDuelingDQNAgent:
         self.clear_pending()
         if key == self.map_key:
             return
-        if self.replay.size > 0:
-            kept = ReplayBuffer(
-                min(REHEARSAL_PER_MAP, self.replay.size), self.state_dim, self.prioritized, self.replay.alpha
-            )
+        if self.map_key is not None and self.train_steps > 0:
+            # Keep full REHEARSAL_PER_MAP capacity so background practice can append later
+            kept = ReplayBuffer(REHEARSAL_PER_MAP, self.state_dim, self.prioritized, self.replay.alpha)
             self.replay.sample_into(kept)
             self.rehearsal[self.map_key] = kept
         self.replay.clear()
@@ -327,17 +338,25 @@ class DoubleDuelingDQNAgent:
         self.epsilon = max(self.eps_min, self.epsilon * self.eps_decay)
 
     def select_actions(
-        self, obs: np.ndarray, alive_mask: np.ndarray
+        self,
+        obs: np.ndarray,
+        alive_mask: np.ndarray,
+        epsilon: Optional[float] = None,
+        held: Optional[Dict[int, Tuple[int, int]]] = None,
     ) -> Tuple[List[int], List[bool]]:
         """
         Select actions for all parallel agents using Ape-X style per-agent epsilon diversity:
         - Agent 0 (and Agent 1 when N >= 6) act as low-epsilon elite scouts to showcase current best policy
           and seed high-reward trajectories into the shared Replay Buffer.
-        - Remaining agents explore at staggered multiples around self.epsilon.
+        - Remaining agents explore at staggered multiples around epsilon.
         """
         n = obs.shape[0]
         actions = [0] * n
         explores = [False] * n
+        eps = self.epsilon if epsilon is None else float(epsilon)
+        held_map = self._held if held is None else held
+        hold_mean = 0.5 * (EXPLORE_HOLD[0] + EXPLORE_HOLD[1])
+        top_k = min(GUIDED_TOP_K, self.action_dim)
 
         with torch.no_grad():
             t_obs = torch.from_numpy(obs).to(self.device)
@@ -348,24 +367,59 @@ class DoubleDuelingDQNAgent:
             if not alive_mask[i]:
                 actions[i] = 0
                 explores[i] = False
+                if not self.eval_mode:
+                    held_map.pop(i, None)
                 continue
 
             if self.eval_mode:
                 # Tiny 1.5% DeepMind Atari-style tie-breaker prevents deterministic corner lock
                 agent_eps = 0.0 if i == 0 else 0.015
-            elif i == 0:
+                if np.random.random() < agent_eps:
+                    actions[i] = int(np.random.randint(0, self.action_dim))
+                    explores[i] = True
+                else:
+                    actions[i] = int(greedy_actions[i])
+                    explores[i] = False
+                continue
+
+            if self.hold_explore:
+                act, rem = held_map.get(i, (0, 0))
+                if rem > 0:
+                    actions[i] = act
+                    explores[i] = True
+                    if rem > 1:
+                        held_map[i] = (act, rem - 1)
+                    else:
+                        held_map.pop(i, None)
+                    continue
+
+            if i == 0:
                 # Elite scout: mostly exploits so user sees the current best learned policy immediately
-                agent_eps = min(self.epsilon * 0.25, 0.08) if self.train_steps > 120 else self.epsilon * 0.65
+                agent_eps = min(eps * 0.25, 0.08) if self.train_steps > 120 else eps * 0.65
             elif i == 1 and n >= 6:
-                agent_eps = self.epsilon * 0.45
+                agent_eps = eps * 0.45
             else:
                 # Staggered exploration across the squad
                 spread = 0.6 + 0.75 * (i / max(1, n - 1))
-                agent_eps = min(0.98, self.epsilon * spread)
+                agent_eps = min(0.98, eps * spread)
 
-            if np.random.random() < agent_eps:
-                actions[i] = int(np.random.randint(0, self.action_dim))
+            # Scale start probability so total exploratory fraction stays agent_eps under multi-step holds
+            p_start = (
+                agent_eps / (agent_eps + hold_mean * (1.0 - agent_eps))
+                if self.hold_explore
+                else agent_eps
+            )
+            if np.random.random() < p_start:
+                if self.guided and np.random.random() >= max(MIN_UNIFORM, eps):
+                    top_actions = np.argsort(q_vals[i])[-top_k:]
+                    act = int(top_actions[np.random.randint(0, top_k)])
+                else:
+                    act = int(np.random.randint(0, self.action_dim))
+                actions[i] = act
                 explores[i] = True
+                if self.hold_explore:
+                    dur = int(np.random.randint(EXPLORE_HOLD[0], EXPLORE_HOLD[1] + 1))
+                    held_map[i] = (act, dur - 1)
             else:
                 actions[i] = int(greedy_actions[i])
                 explores[i] = False
@@ -380,10 +434,14 @@ class DoubleDuelingDQNAgent:
         next_states: np.ndarray,
         dones: np.ndarray,
         alive_before: np.ndarray,
+        pending: Optional[List[Deque[Tuple[np.ndarray, int, float]]]] = None,
+        replay: Optional[ReplayBuffer] = None,
     ) -> None:
         n_agents = states.shape[0]
-        if len(self._pending) != n_agents:
-            self._pending = [deque() for _ in range(n_agents)]
+        pend = self._pending if pending is None else pending
+        if len(pend) != n_agents:
+            pend[:] = [deque() for _ in range(n_agents)]
+        buf = self.replay if replay is None else replay
 
         out_s: List[np.ndarray] = []
         out_a: List[int] = []
@@ -398,7 +456,7 @@ class DoubleDuelingDQNAgent:
         for i in range(n_agents):
             if not alive_before[i]:
                 continue
-            q = self._pending[i]
+            q = pend[i]
             q.append((states[i].copy(), int(actions[i]), float(rewards[i])))
 
             if dones[i]:
@@ -432,7 +490,7 @@ class DoubleDuelingDQNAgent:
 
         if out_s:
             m = len(out_s)
-            added = self.replay.push_batch(
+            added = buf.push_batch(
                 np.asarray(out_s, dtype=np.float32),
                 np.asarray(out_a, dtype=np.int64),
                 np.asarray(out_r, dtype=np.float32),
@@ -441,11 +499,12 @@ class DoubleDuelingDQNAgent:
                 np.ones(m, dtype=np.bool_),
                 np.asarray(out_disc, dtype=np.float32),
             )
-            self.total_transitions += added
+            if replay is None:
+                self.total_transitions += added
 
     def _sample_batch(self, beta: float) -> Tuple[List[np.ndarray], List[Tuple[ReplayBuffer, np.ndarray]]]:
         """Half of the batch from the current map and half shared by the maps visited before."""
-        old = list(self.rehearsal.values())
+        old = [buf for buf in self.rehearsal.values() if buf.size > 0]
         if not old:
             *data, idxs, weights = self.replay.sample(self.batch_size, beta=beta)
             return [*data, weights], [(self.replay, idxs)]
@@ -454,6 +513,8 @@ class DoubleDuelingDQNAgent:
         plan = [(self.replay, self.batch_size - sum(shares)), *zip(old, shares)]
         parts, origin = [], []
         for buf, n in plan:
+            if n == 0:
+                continue
             *data, idxs, weights = buf.sample(n, beta=beta)
             parts.append([*data, weights])
             origin.append((buf, idxs))
@@ -577,10 +638,27 @@ class DoubleDuelingDQNAgent:
             "total_params": sum(p.numel() for p in self.online_net.parameters()),
         }
 
+    @staticmethod
+    def _pack_memories(buf: ReplayBuffer) -> Dict[str, torch.Tensor]:
+        idxs = np.random.permutation(buf.size)[:SAVED_PER_MAP]
+        return {
+            "states": torch.from_numpy(buf.states[idxs].astype(np.float16)),
+            "actions": torch.from_numpy(buf.actions[idxs].astype(np.int8)),
+            "rewards": torch.from_numpy(buf.rewards[idxs].astype(np.float32)),
+            "next_states": torch.from_numpy(buf.next_states[idxs].astype(np.float16)),
+            "dones": torch.from_numpy(buf.dones[idxs].astype(np.float32)),
+            "discounts": torch.from_numpy(buf.discounts[idxs].astype(np.float32)),
+        }
+
     def save(self, path: str, extra: Optional[Dict[str, Any]] = None) -> None:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        memories: Dict[Any, Dict[str, torch.Tensor]] = {
+            k: self._pack_memories(buf) for k, buf in self.rehearsal.items() if buf.size > 0
+        }
+        if self.map_key is not None and self.replay.size > 0:
+            memories[self.map_key] = self._pack_memories(self.replay)
         payload = {
             "state_dim": self.state_dim,
             "online_net": self.online_net.state_dict(),
@@ -590,6 +668,7 @@ class DoubleDuelingDQNAgent:
             "train_steps": self.train_steps,
             "episodes_trained": self.episodes_trained,
             "smooth_loss": self.smooth_loss,
+            "memories": memories,
             "extra": extra or {},
         }
         torch.save(payload, path)
@@ -598,9 +677,10 @@ class DoubleDuelingDQNAgent:
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
         online_sd = ckpt.get("online_net", {})
         fc1_w = online_sd.get("fc1.weight")
-        if fc1_w is not None and fc1_w.shape[1] != self.state_dim:
+        bad_dim = fc1_w.shape[1] if fc1_w is not None else ckpt.get("state_dim")
+        if bad_dim is not None and int(bad_dim) != self.state_dim:
             raise ValueError(
-                f"Modelo incompatible: el checkpoint espera state_dim={fc1_w.shape[1]}, "
+                f"Modelo incompatible: el checkpoint espera state_dim={bad_dim}, "
                 f"pero el agente actual usa state_dim={self.state_dim}."
             )
         self.online_net.load_state_dict(ckpt["online_net"])
@@ -614,5 +694,25 @@ class DoubleDuelingDQNAgent:
         self.train_steps = int(ckpt.get("train_steps", 0))
         self.episodes_trained = int(ckpt.get("episodes_trained", 0))
         self.smooth_loss = float(ckpt.get("smooth_loss", 0.0))
+        self.replay.clear()
+        self.rehearsal.clear()
+        self.map_key = None
         self.clear_pending()
+
+        for k, mem in ckpt.get("memories", {}).items():
+            s = mem["states"].cpu().numpy().astype(np.float32)
+            if len(s) == 0:
+                continue
+            buf = ReplayBuffer(REHEARSAL_PER_MAP, self.state_dim, self.prioritized, self.replay.alpha)
+            buf.push_batch(
+                s,
+                mem["actions"].cpu().numpy().astype(np.int64),
+                mem["rewards"].cpu().numpy().astype(np.float32),
+                mem["next_states"].cpu().numpy().astype(np.float32),
+                mem["dones"].cpu().numpy().astype(np.float32),
+                np.ones(len(s), dtype=np.bool_),
+                mem["discounts"].cpu().numpy().astype(np.float32),
+            )
+            self.rehearsal[k] = buf
+
         return ckpt.get("extra", {})

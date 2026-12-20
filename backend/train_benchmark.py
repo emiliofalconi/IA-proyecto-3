@@ -253,6 +253,8 @@ def train_and_evaluate(
     random_baseline: bool = False,
     val_waves: Optional[int] = None,
     test_waves: Optional[int] = None,
+    guided: bool = True,
+    hold_explore: bool = True,
 ) -> Dict[str, Any]:
     """Train, validate, checkpoint best weights, and run the final test suite."""
     t0 = time.perf_counter()
@@ -281,6 +283,8 @@ def train_and_evaluate(
         "threads": threads,
         "init": init_path,
         "random_baseline": random_baseline,
+        "guided": guided,
+        "hold_explore": hold_explore,
     }
 
     history: List[Dict[str, Any]] = []
@@ -314,11 +318,14 @@ def train_and_evaluate(
         prioritized=per,
         eps_decay=eps_decay,
         lr_anneal_steps=lr_anneal,
+        guided=guided,
+        hold_explore=hold_explore,
     )
     if threads is not None:
         torch.set_num_threads(threads)
     if init_path:
         agent.load(init_path)
+    agent.on_map_changed("varied" if varied_maps else (env.level_id, env.seed), refresh_exploration=False)
 
     totals = {"diamonds": 0, "escapes": 0, "eliminations": 0, "best_escape_rate": 0.0}
     best_score = -1.0
@@ -465,6 +472,8 @@ def main() -> None:
     parser.add_argument("--json", dest="json_path", type=str, default=None)
     parser.add_argument("--init", dest="init_path", type=str, default=None)
     parser.add_argument("--random-baseline", action="store_true")
+    parser.add_argument("--guided", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--hold-explore", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
     train_and_evaluate(
@@ -486,6 +495,8 @@ def main() -> None:
         json_path=args.json_path,
         init_path=args.init_path,
         random_baseline=args.random_baseline,
+        guided=args.guided,
+        hold_explore=args.hold_explore,
     )
 
 

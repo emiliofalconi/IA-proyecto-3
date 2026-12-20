@@ -24,6 +24,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .dqn import DoubleDuelingDQNAgent
 from .env import MAX_STEPS, MuseumHeistEnv
+from .practice import MapPractice
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT_DIR / "frontend"
@@ -37,6 +38,7 @@ class SimulationController:
     def __init__(self) -> None:
         self.env = MuseumHeistEnv(level_id=1, num_agents=12)
         self.agent = DoubleDuelingDQNAgent()
+        self.practice = MapPractice()
         self.obs: np.ndarray = self.env.get_observations(record_focused_rays=True)
 
         self.paused: bool = False
@@ -111,6 +113,7 @@ class SimulationController:
 
         if not self.agent.eval_mode:
             self.agent.store_transitions(self.obs, actions, rewards, next_obs, dones, alive_before)
+            self.practice.step(self.agent)
             self._step_train_acc += 1
             if self._step_train_acc >= 3:
                 self._step_train_acc = 0
@@ -300,6 +303,7 @@ class SimulationController:
                 self.obs = self.env.reset()
             elif cmd == "reset_brain":
                 self.agent.reset_brain()
+                self.practice.reset()
                 self._pending_updates = 0
                 self.env.episode = 0
                 self.history = []
@@ -355,6 +359,7 @@ class SimulationController:
                         detail = str(exc) if isinstance(exc, ValueError) else "arquitectura o formato incompatible"
                         toast = f"No se pudo cargar {filename}: {detail}"
                     else:
+                        self.practice.reset()
                         self.varied_maps = False
                         self._reset_best_window()
                         lvl = int(extra.get("level_id", self.env.level_id))
